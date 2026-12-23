@@ -212,10 +212,82 @@ def _z30_c120_exports():
     }
 
 
+@functools.lru_cache(maxsize=None)
+def z50_c260():
+    """Nikon Z50 C 2.60 profile (Phase 1 static port from eg1630_026000.bi).
+
+    NOTE: Passes CameraProfile.verify() against stock eg1630_026000.bi, but
+    hardware-dependent items (7 MiB runtime remap to 0xCC400000, ui_service_phase
+    0xC181E58C live transition, language_hans/hant 26/27 enum readback, and the
+    unlocked pool_is_empty gate difference in core_api.py) must be verified
+    before flashing a camera.
+    """
+    from ..container import CONTAINERS
+    from . import z50_0260
+    return CameraProfile(
+        key='z50-c2.60', model='Nikon Z50', firmware='C 2.60',
+        container_sha256=CONTAINERS['z50-c2.60'].sha256,
+        stock_sha256=z50_0260.STOCK_SHA256, stock_size=z50_0260.STOCK_SIZE,
+        base=z50_0260.BASE, scatter=z50_0260.SCATTER, scatter_table=z50_0260.BASE + 0x14000,
+        code=(0x10020000, 0x10700000), alias=0xCC400000 - 0x10000000, ram=(0xC1800000, 0xC9200000),
+        card_dir='Z50', resident_name='EG163020.BIN',
+        natives=dict(
+            memset=0x10172F6C, memcpy=0x10173068,
+            set_path=0x102E3642, open=0x102E3646, read=0x102E37B8, close=0x102E36D2,
+            fd_close=0x1029247E, fd_write=0x102924FA,
+            pool_alloc=0x10172348, pool_free=0x1017235A,
+            ipi_lock=0x10051978, ipi_unlock=0x100519A0, ipi_call=0x100519B0, ipi_wait_done=0x10051A54,
+            accel_read=0x101AFA96,
+            cache_clean=0x101DB010, cache_clean_invalidate=0x101DB080,
+            image_pool_inactive=0x100E4DB2, image_pool_alloc=0x100E4DCC, image_pool_free=0x100E4E16,
+            image_pool_avail=0x100E4E78, image_pool_inner=0x100E50D0,
+            image_pool_unlock=0x10172F3E, image_pool_check_locked=0x100E4DB2,
+            vg_rect=0x1045CEB0, vg_image=0x1045D710, vg_geti=0x104E1F1C, vg_seti=0x104E1EA6,
+            ptp_respond=0x1041998A, file_delete=0x102E3804, file_rename=0x102E388E,
+            setting_read=0x1041E0F4),
+        data=dict(
+            loader_cell=0xC18376EC,         # +0x0C of unused zeroed page-0 menu record (0xC18376E0)
+            ui_service_phase=0xC181E58C,    # u8: static candidate (0 -> 1/2), confirm on camera
+            smp_registry=0xC29913E0, cpu_count=0xC18FFF94, ipi_slot=0xC2974EAC, ipi_handler=0x100527A8,
+            imu_success=0x101B0198, imu_failure=0x101B0128,
+            fs_success=0x04390080, fs_create=0x301,
+            language_key=0x1400, language_hans=26, language_hant=27,   # confirm enum on camera
+            image_pool_count=0x64, image_pool_owner_tag=0, image_pool_dram=(0x8AF00000, 0xBF300000),
+            jpeg_encode_calls=(0x100B95C8, 0x100B971A, 0x100B995C, 0x100B9ACC, 0x100B9C66),
+            ms_clock=0xC18FFFF0, view_kind=0xC182C574, overlay_busy=(0xC2020F60, 0xC2020F54),
+            draw_target=0xC180A6B4, osd_target=2, vg_blend=0x1104, vg_blend_src=0x2000),
+        anchors=(Anchor('imu_tick', 0x101B0190, bytes.fromhex('fff781fc0128c7d1')),
+                 Anchor('pool_is_empty', 0x100E4EE2, bytes.fromhex('70b501240546fff763ff08b1')),
+                 Anchor('pool_teardown', 0x100E4F1E, bytes.fromhex('2de9f0410646012400eb4601')),
+                 Anchor('jpeg_encode', 0x100A9EBA, bytes.fromhex('2de9f041012605460021'))),
+        exports=_z50_c260_exports(),
+    )
+
+
+def _z50_c260_exports():
+    """Z50 C 2.60 equivalents of the card-mod stock exports."""
+    return {
+        'mem.ram_lo': 0xC1800000, 'mem.ram_hi': 0xC9200000,
+        'libc.memcpy_arm': 0x1017306C,
+        'prop.read_flag': Anchor('prop.read_flag', 0x100C487C, bytes.fromhex('38b50c4600212160')),
+        'mtp.prop_list_object': Anchor('mtp.prop_list_object', 0x1053C0DC, bytes.fromhex('2de9f05f92468346')),
+        'mtp.handle_to_file': 0x1035236E | 1, 'mtp.record_acquire': 0x103537B0 | 1,
+        'mtp.record_release': 0x10353490 | 1, 'mtp.count_only': 0xC29247DC + 0x7C,
+        'wifi.country_table_ref': Anchor('wifi.country_table_ref', 0x101DB308, bytes.fromhex('0c6d2b11')),
+        'video.orientation': 0x101AF4CE | 1,
+        'video.mux_configure': Anchor('video.mux_configure', 0x102C4EDA, bytes.fromhex('2de9f041f8b1f1b10a68')),
+        'video.mux_configure_error': 0x102C4F20 | 1,
+        'video.matrix_copy': Anchor('video.matrix_copy', 0x102C42FA, bytes.fromhex('aff6f8110ba8aef658ee')),
+        'video.stock_matrix': 0x102C3904,
+        'lv.focal_gate_call': Anchor('lv.focal_gate_call', 0x10400B9C, bytes.fromhex('3a20fbf774fd0028')),
+        'lv.widget_gate': 0x103FC68A | 1, 'lv.widget_table': 0x10660138,
+    }
+
+
 # key -> profile factory; None: a body the framework is designed for but that is not ported yet.
-PROFILES = {'z30-c1.20': z30_c120, 'zfc': None, 'z50': None}
+PROFILES = {'z30-c1.20': z30_c120, 'zfc': None, 'z50': z50_c260, 'z50-c2.60': z50_c260}
 DEFAULT = 'z30-c1.20'
-NOT_PORTED = {'zfc': 'Nikon Zfc', 'z50': 'Nikon Z50'}
+NOT_PORTED = {'zfc': 'Nikon Zfc'}
 
 
 def get(key=DEFAULT):
