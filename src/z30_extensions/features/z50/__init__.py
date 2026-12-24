@@ -15,6 +15,8 @@ from .low_risk import (
     add_video_rot,
     add_wifi_5ghz,
 )
+from .photo_lut import add_photo_lut
+from .starlight import add_starlight
 
 FEATURES = {
     'm900': add_m900,
@@ -24,37 +26,51 @@ FEATURES = {
     'focal-length': add_focal_length,
     'bitrate-uncap': add_bitrate_uncap,
     'movie-limit-uncap': add_movie_limit_uncap,
+    'photo-lut': add_photo_lut,
+    'starlight': add_starlight,
 }
+STARLIGHT_MODES = {'starlight-low': 1, 'starlight-normal': 2, 'starlight-high': 3}
 FEATURE_ORDER = tuple(FEATURES)
-PRESETS = ('phase3-all',) + FEATURE_ORDER
+PHASE3_FEATURES = ('m900', 'mtp-fast', 'wifi-5ghz', 'video-rot', 'focal-length', 'bitrate-uncap', 'movie-limit-uncap')
+PRESETS = ('phase3-all', 'all') + FEATURE_ORDER + tuple(STARLIGHT_MODES)
 
 
 def resolve(names):
-    """Expand 'phase3-all' and deduplicate while preserving FEATURE_ORDER."""
+    """Expand preset groups and deduplicate while preserving FEATURE_ORDER."""
     selected = [names] if isinstance(names, str) else list(names)
     if not selected:
         selected = ['phase3-all']
     chosen = set()
+    star_mode = 2
     for name in selected:
         if name == 'phase3-all':
+            chosen.update(PHASE3_FEATURES)
+        elif name == 'all':
             chosen.update(FEATURE_ORDER)
+        elif name in STARLIGHT_MODES:
+            chosen.add('starlight')
+            star_mode = STARLIGHT_MODES[name]
         elif name in FEATURES:
             chosen.add(name)
         else:
             raise ValueError(f'Unknown Z50 feature {name!r} (known: {", ".join(PRESETS)})')
-    return [name for name in FEATURE_ORDER if name in chosen]
+    ordered = [name for name in FEATURE_ORDER if name in chosen]
+    return ordered, star_mode
 
 
 def build_patch(source, resident, names=('phase3-all',), *, universal=False):
-    """Link selected Z50 Phase 3 features into a CardPatch against RESIDENT."""
+    """Link selected Z50 features into a CardPatch against RESIDENT."""
     from ... import card
     from ...platform import profile as camera_profile
     z50 = camera_profile.get('z50-c2.60')
-    enabled = resolve(names)
+    enabled, star_mode = resolve(names)
 
     def _add(plan):
         for name in enabled:
-            FEATURES[name](plan)
+            if name == 'starlight':
+                add_starlight(plan, default_mode=star_mode)
+            else:
+                FEATURES[name](plan)
 
     patch, features = card.link_standalone(source, resident, _add, name='z50-phase3', profile=z50)
     if universal:
