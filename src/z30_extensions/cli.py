@@ -119,8 +119,10 @@ def main(argv=None):
                              'NAME=MOD sets its 8.3 file name) to OUTPUT/Z30/MODS with MODS.LST; repeatable')
     parser.add_argument('--list-mods', action='store_true', help='List the mods of mods/ and exit')
     parser.add_argument('--patch-only', action='store_true',
-                        help='With --card: only OUTPUT/Z30/WL.PATCH, for the resident EG in OUTPUT; '
+                        help='With --card: only OUTPUT/<card_dir>/WL.PATCH, for the resident EG in OUTPUT; '
                              'without one there, for the resident EG this program builds (not written)')
+    parser.add_argument('--loader-only', action='store_true',
+                        help='With --card: only build the resident loader EG, its report, and WL-LOADER.JSON')
     args = parser.parse_args(argv)
     if args.list_mods:
         from . import mod_set
@@ -134,12 +136,16 @@ def main(argv=None):
         parser.error('--source and --output are required')
     if args.patch_only and not args.card:
         parser.error('--patch-only needs --card')
+    if args.loader_only and not args.card:
+        parser.error('--loader-only needs --card')
+    if args.patch_only and args.loader_only:
+        parser.error('--patch-only and --loader-only exclude each other')
     if (args.mod or args.core_api) and not args.card:
         parser.error('--mod and --core-api need --card')
     mods = []
     if args.card:
         if args.extracted_eg:
-            parser.error('--card needs the original Z_30_0120.bin')
+            parser.error('--card needs the original stock firmware container (e.g. Z_30_0120.bin or Z_50_0260.bin)')
         try:
             from . import mod_set
             for spec in args.mod:
@@ -147,9 +153,16 @@ def main(argv=None):
                 mods.append(mod_set.load(target, name or None))
         except (ValueError, OSError) as error:
             parser.exit(1, f'Build failed: {error}\n')
-        existing = [str(p) for p in card.kit_outputs(args.output, args.patch_only, mods=mods) if p.exists()]
+        from .container import detect_container
+        from .platform import profile as camera_profile
+        try:
+            prof = camera_profile.get(detect_container(args.source.read_bytes()).key)
+        except (ValueError, OSError):
+            prof = None
+        existing = [str(p) for p in card.kit_outputs(args.output, args.patch_only, args.loader_only,
+                                                     mods=mods, profile=prof) if p.exists()]
         if existing:
-            parser.error('Already exists; choose a fresh folder (or move the old Z30/WL.PATCH away): '
+            parser.error('Already exists; choose a fresh folder (or move the old WL.PATCH away): '
                          + ', '.join(existing))
     else:
         metadata = args.output.with_suffix('.json')
@@ -159,32 +172,40 @@ def main(argv=None):
             parser.error('Output or report already exists; choose fresh paths')
     try:
         selected = args.feature
-        if args.interactive or (not selected and sys.stdin.isatty()):
-            selected = choose_presets()
-        if not selected:
-            selected = ['full']
-        selected, features = resolve_presets(selected)
-        print('Enabled features: ' + ', '.join(features))
+        if not args.loader_only:
+            if args.interactive or (not selected and sys.stdin.isatty()):
+                selected = choose_presets()
+            if not selected:
+                selected = ['full']
+            selected, features = resolve_presets(selected)
+            print('Enabled features: ' + ', '.join(features))
         if args.card:
             kit = card.write_kit(args.source, selected, args.output, patch_only=args.patch_only,
+                                 loader_only=args.loader_only,
                                  rebuild_resident=args.patch_only, core_api=args.core_api, mods=mods)
         else:
             report, metadata = build_to_files(args.source, selected, args.output, args.extracted_eg)
     except (ValueError, OSError) as error:
         parser.exit(1, f'Build failed: {error}\n')
     if args.card:
+        from .platform import profile as camera_profile
+        prof = camera_profile.get(kit['profile'])
+        kp = card.kit_paths(prof)
         for path in kit['written']:
             print(f'Built {path}')
-        print(f'Resident id {kit["resident"].identity:#010x}; WL.PATCH {kit["patch_bytes"]} bytes'
-              + (' with the Core API' if kit['core_api'] else ''))
+        if args.loader_only:
+            print(f'Resident id {kit["resident"].identity:#010x} (loader only, {prof.model} {prof.firmware})')
+        else:
+            print(f'Resident id {kit["resident"].identity:#010x}; WL.PATCH {kit["patch_bytes"]} bytes'
+                  + (' with the Core API' if kit['core_api'] else ''))
         for mod in kit['mods']:
             print(f'Mod {mod["file"]}: {mod["name"] or mod["mod_id"]} v{mod["version"]} (Core API v{mod["min_core_api"]}+)')
         for line in kit['restore']:
             print(f'Reverse-restore {line}')
         if kit['resident_from'] == 'program':
-            print('Built for the resident EG this program builds (no EG209020.BIN in the output folder).')
+            print(f'Built for the resident EG this program builds (no {kp.RESIDENT_NAME} in the output folder).')
         if not args.patch_only:
-            print(f'Flash {args.output / card.RESIDENT_NAME} once, then copy the Z30 folder to the SD card.')
+            print(f'Flash {args.output / kp.RESIDENT_NAME} once, then copy the {prof.card_dir} folder to the SD card.')
         return 0
     print(f'Built {args.output}: {report["sha256"]}')
     print(f'Report: {metadata}')

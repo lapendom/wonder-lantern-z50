@@ -32,6 +32,7 @@ import json
 import struct
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 
 from .build import build
 from .features.card import debug_ptp, loader as card_loader, firmware_banner
@@ -59,9 +60,14 @@ REQUIRED = 1
 
 # Readable at the start of the resident tail (right after the stock image), so a
 # hex dump or strings of the flashed EG names the project and its licence.
-BANNER = (f'Wonder Lantern Z30 - resident card loader v{card_loader.VERSION}\n'.encode('ascii') +
-          b'Copyright (c) 2026 CaCl2 (GitHub: RealCaCl2)\n'
-          b'MIT License\0')
+def resident_banner(profile=None):
+    model = (profile.model.replace('Nikon ', '') if profile is not None else 'Z30')
+    return (f'Wonder Lantern {model} - resident card loader v{card_loader.VERSION}\n'.encode('ascii') +
+            b'Copyright (c) 2026 CaCl2 (GitHub: RealCaCl2)\n'
+            b'MIT License\0')
+
+
+BANNER = resident_banner()
 
 
 @dataclass
@@ -140,13 +146,17 @@ class Resident:
     report: dict = field(default_factory=dict)
 
 
-def runtime_address(offset, size):
+def runtime_address(offset, size, profile=None):
     """Where the loader writes an edit recorded at decoded-EG offset `offset`."""
-    address = BASE + offset
-    source, destination, length, _ = SCATTER
+    if profile is None:
+        base, scatter, dram_end = BASE, SCATTER, DRAM_END
+    else:
+        base, scatter, dram_end = profile.base, profile.scatter, profile.code[1]
+    address = base + offset
+    source, destination, length, _ = scatter
     if source <= address and address + size <= source + length:
         return destination + address - source
-    if BASE <= address and address + size <= DRAM_END:
+    if base <= address and address + size <= dram_end:
         return address
     raise ValueError(f'Edit at {address:#x} lies in EG memory the camera cannot write')
 
@@ -209,19 +219,24 @@ def find_relocs(a, b, delta, where='tail'):
 
 # --- resident firmware -------------------------------------------------------
 
-def _resident_plan(source, identity, *, prune_languages=True, resident_assets=None):
-    plan = Plan(source)
+def _resident_plan(source, identity, *, prune_languages=True, resident_assets=None, profile=None):
+    from .platform import fonts as zfonts
+    from .platform import profile as camera_profile
+    profile = profile or camera_profile.get()
+    plan = Plan(source, profile=profile)
     if prune_languages:
         prune_langs.add(plan)
-    banner = plan.alloc(BANNER)
+    banner_bytes = resident_banner(profile)
+    banner = plan.alloc(banner_bytes)
     functions = {}
     cjk_fonts.add(plan, functions, common=True)
     font_info = plan.features['cjk_fonts']
+    font_table_bytes = zfonts.spec(profile).FONT_COUNT * 4
     sym_entries = [
-        ('cjk_font_table', functions['cjk_font_table'], 100),
-        ('cjk_font_sizes', int(font_info['size_table'], 16), 100),
+        ('cjk_font_table', functions['cjk_font_table'], font_table_bytes),
+        ('cjk_font_sizes', int(font_info['size_table'], 16), font_table_bytes),
         ('cjk_unified_font', int(font_info['unified_font'], 16), font_info['unified_size']),
-        ('banner', banner, len(BANNER)),
+        ('banner', banner, len(banner_bytes)),
     ]
     asset_addrs = {}
     for name, payload in sorted((resident_assets or {}).items()):
@@ -229,8 +244,9 @@ def _resident_plan(source, identity, *, prune_languages=True, resident_assets=No
         sym_entries.append((name, addr, len(payload)))
         asset_addrs[name] = addr
     symbol_table = plan.alloc(card_loader.pack_symbol_table(sym_entries))
+    dbg = debug_ptp.spec(profile)
     loader_f = card_loader.add(plan, identity, cjk_font_table=functions['cjk_font_table'],
-                               symbol_table=symbol_table, debug_cell=debug_ptp.DEBUG_STATE_CELL)
+                               symbol_table=symbol_table, debug_cell=dbg.DEBUG_STATE_CELL)
     debug_ptp.add(plan, load_file_fn=loader_f['load_file'])
     firmware_banner.add(plan)
     symbols = dict(
@@ -238,50 +254,63 @@ def _resident_plan(source, identity, *, prune_languages=True, resident_assets=No
         banner=banner,
         symbol_table=symbol_table,
         loader_info=int(plan.features['card_loader']['info'], 16),
-        debug_state_cell=debug_ptp.DEBUG_STATE_CELL,
+        debug_state_cell=dbg.DEBUG_STATE_CELL,
         **asset_addrs,
     )
     return plan, symbols
 
 
-def _capabilities():
+def _capabilities(profile=None, *, pruned=True):
+    from .platform import profile as camera_profile
     from .platform.fonts import CJK_FONTS, extra_glyphs
+    profile = profile or camera_profile.get()
+    lp = card_loader.paths(profile)
+    dbg = debug_ptp.spec(profile)
     return dict(
-        format=FORMAT, loader_version=card_loader.VERSION, host_firmware='C 1.20',
+        format=FORMAT, loader_version=card_loader.VERSION, host_firmware=profile.firmware,
+        profile=profile.key,
         sections=list(card_loader.SECTIONS),
         init_abi=card_loader.INIT_ABI, info_fields=list(card_loader.INFO_FIELDS),
         universal_patch=True, unified_cjk=True,
-        safe_mode_skip=card_loader.SKIP_PATH[:-1].decode(),
-        dev_gate=debug_ptp.DEV_PATH[:-1].decode(),
+        safe_mode_skip=lp.SKIP_PATH[:-1].decode(),
+        dev_gate=dbg.DEV_PATH[:-1].decode(),
         debug_opcodes=dict(
             read_mem=hex(debug_ptp.OP_READMEM), begin=hex(debug_ptp.OP_BEGIN),
             chunk=hex(debug_ptp.OP_CHUNK), commit=hex(debug_ptp.OP_COMMIT),
             abort=hex(debug_ptp.OP_ABORT), read=hex(debug_ptp.OP_READ),
             poke=hex(debug_ptp.OP_POKE), load_patch=hex(debug_ptp.OP_LOADPAT),
         ),
-        kept_languages=list(prune_langs.KEPT_LANG_IDS),
-        code=[hex(card_loader.CODE_LO), hex(card_loader.CODE_HI)],
-        ram=[hex(RAM_LO), hex(RAM_HI)],
+        kept_languages=list(prune_langs.KEPT_LANG_IDS) if pruned else [],
+        code=[hex(profile.code[0]), hex(profile.code[1])],
+        ram=[hex(profile.ram[0]), hex(profile.ram[1])],
         glyphs={str(font): ''.join(sorted(extra_glyphs(font))) for font in CJK_FONTS},
     )
 
 
-def build_resident(source, *, prune_languages=True, resident_assets=None):
+def build_resident(source, *, prune_languages=None, resident_assets=None, profile=None):
     """Stock plus everything boot needs before a card can be read, and the loader.
 
     The resident id is the CRC32 of the resident edits and tail built with id 0;
     the loader then carries it and refuses card patches made for anything else
     (unless the patch has resident_id == 0 for universal v2.4+ compatibility).
     """
-    plan, symbols = _resident_plan(source, 0, prune_languages=prune_languages, resident_assets=resident_assets)
+    from .platform import profile as camera_profile
+    profile = profile or camera_profile.get()
+    if prune_languages is None:
+        prune_languages = (profile.key == 'z30-c1.20')
+    plan, symbols = _resident_plan(source, 0, prune_languages=prune_languages,
+                                   resident_assets=resident_assets, profile=profile)
     identity = binascii.crc32(
         bytes(plan.tail)
         + b''.join(struct.pack('<I', p['start']) + bytes(p['buf']) for p in plan.pools)
         + b''.join(struct.pack('<I', e.offset) + e.replacement for e in plan.edits))
-    plan, symbols = _resident_plan(source, identity, prune_languages=prune_languages, resident_assets=resident_assets)
+    plan, symbols = _resident_plan(source, identity, prune_languages=prune_languages,
+                                   resident_assets=resident_assets, profile=profile)
     image, report = plan.finish()
-    capabilities = _capabilities()
-    report.update(card_resident=True, resident_id=hex(identity), banner=BANNER[:-1].decode(),
+    capabilities = _capabilities(profile, pruned=prune_languages)
+    banner_bytes = resident_banner(profile)
+    report.update(card_resident=True, profile=profile.key, resident_id=hex(identity),
+                  banner=banner_bytes[:-1].decode(),
                   resident_symbols={k: hex(v) for k, v in symbols.items()},
                   capabilities=capabilities)
     return Resident(identity, image, symbols, capabilities, report)
@@ -313,7 +342,7 @@ def _check_capabilities(plan, resident):
             raise ValueError(f'{name}: {address:#x} is outside the RAM the resident loader writes')
     from .platform.fonts import CJK_FONTS, coverage
     for font in CJK_FONTS:
-        have = coverage(font, False) | set(map(ord, caps['glyphs'].get(str(font), '')))
+        have = coverage(font, False, plan.profile) | set(map(ord, caps['glyphs'].get(str(font), '')))
         missing = ''.join(sorted(c for c in cjk_fonts.label_chars(font) if ord(c) not in have))
         if missing:
             raise ValueError(f'Labels need characters the resident fonts lack ({missing}): '
@@ -324,7 +353,7 @@ def _check_capabilities(plan, resident):
 
 def build_card(source, preset, resident, menu_tab=False, build_tag='dev', ready_banner=True, banner_debug=False,
                ptp_xfer=False, universal=False, core_api=False, slow_preview=False, oversampled_1080p=False,
-               shot_timing=False):
+               shot_timing=False, profile=None):
     """Link the preset at LINK_BASE, derive relocations, check them at a third base."""
     links = {}
     for base in (LINK_BASE,) + CHECK_BASES:
@@ -332,7 +361,7 @@ def build_card(source, preset, resident, menu_tab=False, build_tag='dev', ready_
                              menu_tab=menu_tab, build_tag=build_tag, resident_id=resident.identity,
                              ready_banner=ready_banner, banner_debug=banner_debug, ptp_xfer=ptp_xfer,
                              core_api=core_api, slow_preview=slow_preview, oversampled_1080p=oversampled_1080p,
-                             shot_timing=shot_timing)
+                             shot_timing=shot_timing, profile=profile)
         links[base] = plan
     first, second, third = (links[b] for b in (LINK_BASE,) + CHECK_BASES)
     patch, summary = link_plans(first, second, third, resident, universal)
@@ -362,7 +391,7 @@ def thumb_calls(code):
     return calls
 
 
-def _check_return_into_patch(edits):
+def _check_return_into_patch(edits, profile=None):
     """Refuse code hooks whose window holds a call returning inside it.
 
     The card loader writes code while tasks run. A task that is inside a call made from
@@ -370,8 +399,9 @@ def _check_return_into_patch(edits):
     literal) and runs data as code: 2026-12-13, the ready banner's old window at 0x103BC4D0
     (bl IMAGE; add sp; pop {pc}) left the graphics dispatcher looping, so the live view
     crawled and no key, not even the power switch, worked until the battery came out."""
+    code_lo, code_hi = profile.code if profile is not None else (card_loader.CODE_LO, card_loader.CODE_HI)
     for edit in edits:
-        if not card_loader.CODE_LO <= edit.address < card_loader.CODE_HI:
+        if not code_lo <= edit.address < code_hi:
             continue
         # A call may stay inside only when the code it returns to does not change.
         inside = [edit.address + i for i, n in thumb_calls(edit.expected)
@@ -388,6 +418,9 @@ def link_plans(first, second, third, resident, universal=False, name='tail'):
     reproduce the third. Edits must expect the resident's bytes, except that a patch
     may take over the resident loader trigger (IMU_SITE) and the resident PTP lookup
     (debug_ptp.LOOKUP): those edits expect what the resident EG holds there."""
+    profile = first.profile
+    a = card_loader.addresses(profile)
+    dbg = debug_ptp.spec(profile)
     _check_capabilities(first, resident)
     delta = CHECK_BASES[0] - LINK_BASE
     moved = CHECK_BASES[1] - LINK_BASE
@@ -402,13 +435,13 @@ def link_plans(first, second, third, resident, universal=False, name='tail'):
             # The resident loader trigger (IMU_SITE) and resident PTP lookup
             # (debug_ptp.LOOKUP) may be taken over by card/research patches.
             takeover = (
-                (start == card_loader.IMU_SITE - BASE and len(expected) == len(card_loader.IMU_STOCK))
-                or (start == debug_ptp.LOOKUP - BASE and len(expected) == len(debug_ptp.LOOKUP_PROLOGUE))
+                (start == a.IMU_SITE - profile.base and len(expected) == len(a.IMU_STOCK))
+                or (start == dbg.LOOKUP - profile.base and len(expected) == len(dbg.LOOKUP_PROLOGUE))
             )
             if not takeover:
                 raise ValueError(f'{edit.name}: the resident firmware changed these bytes')
             expected = resident.image[start:start + len(expected)]
-        edits.append(CardEdit(runtime_address(edit.offset, len(expected)), expected,
+        edits.append(CardEdit(runtime_address(edit.offset, len(expected), profile), expected,
                               edit.replacement, relocs, edit.name))
     if len(first.edits) != len(second.edits) or len(first.ram_edits) != len(second.ram_edits):
         raise ValueError('Edits differ between links')
@@ -418,9 +451,9 @@ def link_plans(first, second, third, resident, universal=False, name='tail'):
         edits.append(CardEdit(address, expected, replacement,
                               find_relocs(replacement, other[2], delta, what), what))
     init = []
-    for a, b, c in zip(first.init_functions, second.init_functions, third.init_functions):
-        offset = (a & ~1) - LINK_BASE
-        if (b & ~1) - CHECK_BASES[0] != offset or (c & ~1) - CHECK_BASES[1] != offset:
+    for a_fn, b_fn, c_fn in zip(first.init_functions, second.init_functions, third.init_functions):
+        offset = (a_fn & ~1) - LINK_BASE
+        if (b_fn & ~1) - CHECK_BASES[0] != offset or (c_fn & ~1) - CHECK_BASES[1] != offset:
             raise ValueError('Load-time functions differ between links')
         if offset % 2 or not 0 <= offset < len(first.tail):
             raise ValueError('Load-time function outside the tail')
@@ -433,21 +466,21 @@ def link_plans(first, second, third, resident, universal=False, name='tail'):
         if relocate(edit.replacement, edit.relocs, moved) != other:
             raise ValueError(f'{edit.name}: relocations do not reproduce the third link')
     _check_overlaps(edits)
-    _check_return_into_patch(edits)
+    _check_return_into_patch(edits, profile)
     patch = CardPatch(0 if universal else resident.identity, bytes(first.tail), tail_relocs, edits, init)
     return patch, dict(tail_bytes=len(patch.tail), tail_relocs=len(tail_relocs),
                        edits=len(edits), ram_edits=len(first.ram_edits), init_functions=len(init),
                        edit_relocs=sum(len(e.relocs) for e in edits), universal=bool(universal))
 
 
-def link_standalone(source, resident, add_features, name='patch', init_count=None):
+def link_standalone(source, resident, add_features, name='patch', init_count=None, profile=None):
     """A WL.PATCH from ADD_FEATURES(plan) alone (research and debug patches): link it at the
     three bases and run link_plans. INIT_COUNT: the number of load-time functions it must have.
     Returns (CardPatch, features of the first link)."""
     from .plan import Plan
     plans = []
     for base in (LINK_BASE,) + CHECK_BASES:
-        plan = Plan(source, tail_base=base, card=True)
+        plan = Plan(source, tail_base=base, card=True, profile=profile)
         add_features(plan)
         plans.append(plan)
     patch, _ = link_plans(*plans, resident, name=name)
@@ -667,16 +700,23 @@ def site_edits(patch, profile, base=None):
     return edits
 
 
-def target_address(address, size):
+def target_address(address, size, profile=None):
     """Where the loader writes `size` bytes for runtime `address`, or None."""
-    if card_loader.CODE_LO <= address and address + size <= card_loader.CODE_HI:
-        return address + DRAM_ALIAS
-    if RAM_LO <= address and address + size <= RAM_HI:
+    if profile is None:
+        code_lo, code_hi, alias, ram_lo, ram_hi = (
+            card_loader.CODE_LO, card_loader.CODE_HI, DRAM_ALIAS, RAM_LO, RAM_HI)
+    else:
+        code_lo, code_hi = profile.code
+        alias = profile.alias
+        ram_lo, ram_hi = profile.ram
+    if code_lo <= address and address + size <= code_hi:
+        return address + alias
+    if ram_lo <= address and address + size <= ram_hi:
         return address
     return None
 
 
-def load(patch, memory, base, resident_id, call=None):
+def load(patch, memory, base, resident_id, call=None, profile=None):
     """Reference loader: what the camera does, on a byte memory.
 
     memory.read(address, size) / memory.write(address, data) see runtime
@@ -691,7 +731,7 @@ def load(patch, memory, base, resident_id, call=None):
     delta = base - patch.link_base
     writes = []
     for edit in patch.edits:
-        target = target_address(edit.address, len(edit.expected))
+        target = target_address(edit.address, len(edit.expected), profile)
         if target is None:
             raise ValueError(f'{edit.address:#x}: not memory the loader writes')
         if memory.read(target, len(edit.expected)) != edit.expected:
@@ -712,6 +752,24 @@ LOADER_INFO_PATH = Path('Z30') / 'WL-LOADER.JSON'
 LOG_PATH = Path('Z30') / 'WL.LOG'
 LUT_DIR = Path('Z30') / 'LUT'
 NP3_DIR = Path('Z30') / 'NP3'
+
+
+def kit_paths(profile=None):
+    """On-disk kit filenames for PROFILE (default: Z30 C 1.20)."""
+    if profile is None:
+        return SimpleNamespace(
+            RESIDENT_NAME=RESIDENT_NAME, REPORT_NAME=REPORT_NAME, PATCH_PATH=PATCH_PATH,
+            PAT_PATH=PAT_PATH, LOADER_INFO_PATH=LOADER_INFO_PATH, LOG_PATH=LOG_PATH,
+            LUT_DIR=LUT_DIR, NP3_DIR=NP3_DIR,
+        )
+    cd = Path(profile.card_dir)
+    res_name = profile.resident_name
+    return SimpleNamespace(
+        RESIDENT_NAME=res_name, REPORT_NAME=Path(res_name).with_suffix('.json').name,
+        PATCH_PATH=cd / 'WL.PATCH', PAT_PATH=cd / 'WL.PAT',
+        LOADER_INFO_PATH=cd / 'WL-LOADER.JSON', LOG_PATH=cd / 'WL.LOG',
+        LUT_DIR=cd / 'LUT', NP3_DIR=cd / 'NP3',
+    )
 FAT_FILESYSTEMS = frozenset({'FAT', 'FAT12', 'FAT16', 'FAT32', 'VFAT', 'MSDOS'})
 
 
@@ -1144,13 +1202,14 @@ def default_build_tag():
     return f'{datetime.date.today():%m-%d} {version or "app"}'
 
 
-def kit_outputs(folder, patch_only=False, loader_only=False, mods=(), fat32_compat=None):
-    """Files a kit writes. MODS: ModFile list (mod_set) whose Z30/MODS files come with WL.PATCH."""
+def kit_outputs(folder, patch_only=False, loader_only=False, mods=(), fat32_compat=None, profile=None):
+    """Files a kit writes. MODS: ModFile list (mod_set) whose MODS files come with WL.PATCH."""
     folder = Path(folder)
-    resident = [folder / RESIDENT_NAME, folder / REPORT_NAME]
-    patch = [folder / PATCH_PATH]
-    if not loader_only and needs_fat32_pat(folder, fat32_compat):
-        patch.append(folder / PAT_PATH)
+    kp = kit_paths(profile)
+    resident = [folder / kp.RESIDENT_NAME, folder / kp.REPORT_NAME]
+    patch = [folder / kp.PATCH_PATH]
+    if not loader_only and (fat32_compat if fat32_compat is not None else (is_fat_filesystem(folder) or (folder / kp.PAT_PATH).is_file())):
+        patch.append(folder / kp.PAT_PATH)
     if mods and not loader_only:
         from . import mod_set
         patch += [folder / path for path in mod_set.files(mods)]
@@ -1159,7 +1218,7 @@ def kit_outputs(folder, patch_only=False, loader_only=False, mods=(), fat32_comp
 
 def write_kit(source_path, presets, folder, patch_only=False, menu_tab=False, build_tag=None,
               ready_banner=True, banner_debug=False, loader_only=False, rebuild_resident=False,
-              ptp_xfer=False, overwrite=False, core_api=False, mods=(), fat32_compat=None):
+              ptp_xfer=False, overwrite=False, core_api=False, mods=(), fat32_compat=None, profile=None):
     """Write FOLDER/EG209020.BIN + .json + Z30/WL-LOADER.JSON (resident loader EG) and FOLDER/Z30/WL.PATCH.
 
     With patch_only only WL.PATCH is written, built for the resident EG already in
@@ -1178,24 +1237,29 @@ def write_kit(source_path, presets, folder, patch_only=False, menu_tab=False, bu
     ModFile objects); they need and imply core_api. Their .PAT files and MODS.LST go to
     FOLDER/Z30/MODS after every mod passed mod_set.check against this WL.PATCH."""
     from . import mod_set
-    from .container import CONTAINER_SHA256, extract_eg
+    from .container import extract_any_eg
+    from .platform import profile as camera_profile
     folder = Path(folder)
-    eg, meta, patch_path = folder / RESIDENT_NAME, folder / REPORT_NAME, folder / PATCH_PATH
-    pat_path = folder / PAT_PATH
-    loader_info_path = folder / LOADER_INFO_PATH
     if patch_only and loader_only:
         raise ValueError('patch_only and loader_only exclude each other')
-    write_pat = False if loader_only else needs_fat32_pat(folder, fat32_compat)
+    raw_container = Path(source_path).read_bytes()
+    spec, stock = extract_any_eg(raw_container)
+    profile = profile or camera_profile.get(spec.key)
+    kp = kit_paths(profile)
+    eg, meta, patch_path = folder / kp.RESIDENT_NAME, folder / kp.REPORT_NAME, folder / kp.PATCH_PATH
+    pat_path = folder / kp.PAT_PATH
+    loader_info_path = folder / kp.LOADER_INFO_PATH
+    write_pat = (False if loader_only
+                 else (bool(fat32_compat) if fat32_compat is not None
+                       else (is_fat_filesystem(folder) or pat_path.is_file())))
     mods = [] if loader_only else [m if isinstance(m, mod_set.ModFile) else mod_set.load(m) for m in mods]
     core_api = bool(core_api or mods)
     if not overwrite:
-        existing = [str(path) for path in kit_outputs(folder, patch_only, loader_only, mods, fat32_compat=write_pat)
+        existing = [str(path) for path in kit_outputs(folder, patch_only, loader_only, mods,
+                                                      fat32_compat=write_pat, profile=profile)
                     if path.exists()]
         if existing:
             raise ValueError(f'Refusing to overwrite: {", ".join(existing)}')
-    stock = extract_eg(Path(source_path).read_bytes())
-    from .platform import profile as camera_profile
-    profile = camera_profile.get()
     problems = profile.verify(stock)
     if problems:
         raise ValueError(f'{profile.model} {profile.firmware} profile: ' + '; '.join(problems))
@@ -1205,14 +1269,14 @@ def write_kit(source_path, presets, folder, patch_only=False, menu_tab=False, bu
         if all(present):
             resident, resident_from = load_resident(eg, meta), 'folder'
         elif rebuild_resident and not any(present):
-            resident, resident_from = build_resident(stock), 'program'
+            resident, resident_from = build_resident(stock, profile=profile), 'program'
         elif rebuild_resident:
-            raise ValueError(f'{folder} has only one of {RESIDENT_NAME} and {REPORT_NAME}')
+            raise ValueError(f'{folder} has only one of {kp.RESIDENT_NAME} and {kp.REPORT_NAME}')
         else:
-            raise ValueError(f'Updating only the card file needs the flashed {RESIDENT_NAME} '
-                             f'and {REPORT_NAME} in {folder}')
+            raise ValueError(f'Updating only the card file needs the flashed {kp.RESIDENT_NAME} '
+                             f'and {kp.REPORT_NAME} in {folder}')
     else:
-        resident = build_resident(stock)
+        resident = build_resident(stock, profile=profile)
     tag = build_tag or default_build_tag()
     blob = card_report = None
     if not loader_only:
@@ -1221,18 +1285,19 @@ def write_kit(source_path, presets, folder, patch_only=False, menu_tab=False, bu
         patch, card_report = build_card(stock, preset, resident, menu_tab=menu_tab,
                                         build_tag=tag,
                                         ready_banner=ready_banner, banner_debug=banner_debug,
-                                        ptp_xfer=ptp_xfer, core_api=core_api)
+                                        ptp_xfer=ptp_xfer, core_api=core_api, profile=profile)
         blob = pack(patch)
         if mods:
             mod_set.check(mods, card_report['features'].get('core_api'), patch.edits)
-    restore = _restore_check(stock, resident, None if loader_only else patch, mods, resident_from == 'built')
+    restore = _restore_check(stock, resident, None if loader_only else patch, mods,
+                             resident_from == 'built', profile=profile)
     folder.mkdir(parents=True, exist_ok=True)
     written = []
     text_mode = 'w' if overwrite else 'x'
     bin_mode = 'wb' if overwrite else 'xb'
     if not patch_only:
         report = resident.report
-        report['container_sha256'] = CONTAINER_SHA256
+        report['container_sha256'] = profile.container_sha256
         if card_report:
             report['card_patch'] = dict(presets=presets, menu_tab=menu_tab, **card_report['card'])
             core = card_report['features'].get('core_api')
@@ -1272,13 +1337,13 @@ def write_kit(source_path, presets, folder, patch_only=False, menu_tab=False, bu
                 mods=[m.describe() for m in mods], restore=restore, profile=profile.key)
 
 
-def _restore_check(stock, resident, patch, mods, check_resident):
+def _restore_check(stock, resident, patch, mods, check_resident, profile=None):
     """Reverse-restore check (restore_check) of what a kit writes; raises before anything is written."""
     from . import restore_check
     results = [restore_check.check_resident(stock, resident.image, resident.report)] if check_resident else []
     if patch is not None:
         named = [('WL.PATCH', patch)] + [(m.name, parse(m.blob)) for m in mods]
-        results += restore_check.check_card(resident.image, named, resident.identity)
+        results += restore_check.check_card(resident.image, named, resident.identity, profile=profile)
     problems = [p for r in results for p in r.problems]
     if problems:
         raise ValueError('Reverse-restore check failed: ' + '; '.join(problems[:8]))

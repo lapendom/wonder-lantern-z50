@@ -354,9 +354,11 @@ class CameraProfileTests(unittest.TestCase):
         self.assertEqual(len(bare.missing()), sum(len(names) for names in profile.REQUIRED.values()))
         self.assertIn('natives.open', bare.missing())
         self.assertEqual(bare.verify(b'')[0], 'missing natives.memset')
-        for key in ('zfc', 'z50'):
+        for key in ('zfc',):
             with self.assertRaisesRegex(ValueError, 'not ported'):
                 profile.get(key)
+        self.assertEqual(profile.get('z50').key, 'z50-c2.60')
+        self.assertEqual(profile.get('z50').missing(), [])
         with self.assertRaisesRegex(ValueError, 'Unknown camera profile'):
             profile.get('d850')
         with self.assertRaisesRegex(ValueError, 'only Nikon Z30 C 1.20'):

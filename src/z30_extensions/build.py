@@ -73,7 +73,7 @@ def build(source, preset='full', *, aspect_trace=False, aspect_border=False,
           menu_tab=False, ptp_xfer=False, afsel_hook=False, anchor_hook=False, win_hook=False, zone_hook=False, lensdrv_hook=False,
           trkui_hook=False, prune_languages=None, core_api=False, slow_preview=False, fn_dial_log=False,
           oversampled_1080p=False, shot_timing=False, nlog_trial=None, cmos_window=None,
-          precapture_jpeg=None, live_photo=None):
+          precapture_jpeg=None, live_photo=None, profile=None):
     """card=True returns (plan, report) without writing an image: card.py turns
     the plan's edits and tail (assembled at tail_base) into an SD-card patch."""
     # module_host is a research option only: the SD module host is no longer a
@@ -155,13 +155,14 @@ def build(source, preset='full', *, aspect_trace=False, aspect_border=False,
         report.update(preset=selected[0] if len(selected) == 1 else selected,
                       selected_presets=selected, enabled_features=features)
         return output, report
-    plan = Plan(source, tail_base=tail_base, card=card, resident=resident)
+    plan = Plan(source, tail_base=tail_base, card=card, resident=resident, profile=profile)
     if shot_timing and (not card or 'photo-lut' not in features or core_api):
         raise ValueError('Shot timing requires a standalone Photo LUT card patch')
     plan.shot_timing = shot_timing
     use_prune = (prune_languages if prune_languages is not None
-                 else (not card and tail_base is None
-                       and len(plan.source) == STOCK_SIZE and sha256(plan.source) == STOCK_SHA256))
+                 else (not card and tail_base is None and plan.profile.key == 'z30-c1.20'
+                       and len(plan.source) == plan.profile.stock_size
+                       and sha256(plan.source) == plan.profile.stock_sha256))
     if use_prune:
         from .features.menu import languages as prune_langs
         prune_langs.add(plan)
@@ -437,16 +438,18 @@ def build(source, preset='full', *, aspect_trace=False, aspect_border=False,
     from .features.menu.images import install as install_images
     install_images(plan)
     if card:
-        for address, expected in VIDEO_STOCK_WINDOWS:
-            for edit in plan.edits:
-                if edit.offset < address - BASE + len(expected) and address - BASE < edit.offset + len(edit.expected):
-                    raise ValueError('Video shutter differs from stock')
+        if plan.profile.key == 'z30-c1.20':
+            for address, expected in VIDEO_STOCK_WINDOWS:
+                for edit in plan.edits:
+                    if edit.offset < address - plan.base + len(expected) and address - plan.base < edit.offset + len(edit.expected):
+                        raise ValueError('Video shutter differs from stock')
         return plan, dict(preset=selected[0] if len(selected) == 1 else selected,
                           selected_presets=selected, enabled_features=features, features=plan.features)
     output, report = plan.finish()
-    for address, expected in VIDEO_STOCK_WINDOWS:
-        if output[address - BASE:address - BASE + len(expected)] != expected:
-            raise ValueError('Video shutter differs from stock')
+    if plan.profile.key == 'z30-c1.20':
+        for address, expected in VIDEO_STOCK_WINDOWS:
+            if output[address - plan.base:address - plan.base + len(expected)] != expected:
+                raise ValueError('Video shutter differs from stock')
     report['preset'] = selected[0] if len(selected) == 1 else selected
     report['selected_presets'] = selected
     report['enabled_features'] = (features + (['module-host'] if module_host else [])

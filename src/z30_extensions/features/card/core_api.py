@@ -214,6 +214,7 @@ def _runtime_defines(profile, has_overlay, has_menu=False):
         RT_PTP_RESPOND=nat['ptp_respond'], RT_PTP_OK=debug_ptp.OK,
         RT_PTP_GENERAL_ERROR=debug_ptp.GENERAL_ERROR, RT_PTP_INVALID_PARAM=debug_ptp.INVALID_PARAMETER,
         RT_OP_MOD_FILE=OP_MOD_FILE, RT_LOADER_DONE=cl.DONE,
+        RT_CARD_DIR=f'"{profile.card_dir}"',
         RT_HAS_DRAW=int(bool(has_overlay)), RT_SCREEN_H=480, RT_VG_RECT=nat['vg_rect'], RT_VG_IMAGE=nat['vg_image'],
         RT_VG_GETI=nat['vg_geti'], RT_VG_SETI=nat['vg_seti'], RT_VG_BLEND=d['vg_blend'],
         RT_VG_BLEND_SRC=d['vg_blend_src'],
@@ -290,6 +291,33 @@ def finish(plan):
     unlock = p.natives['image_pool_unlock']
     check_locked = p.natives['image_pool_check_locked']
     sites = ''.join(c('r1', site + 5) + 'cmp r5,r1;beq jg_hit;' for site in p.data['jpeg_encode_calls'])
+    if p.data.get('pool_empty_locked', True):
+        # Z30: caller enters pool_is_empty while holding the pool lock; release it before
+        # running listeners, then re-acquire and re-check.
+        pool_empty_gate = (
+            f'mov r4,r0;mov r0,r5;{n(unlock)}'
+            f'cmp r4,#0;bne pe_done;'
+            f'mov r0,r5;{n(rt["core_pool_event"])}'
+            f'mov r0,r5;{n(inner)}mov r0,r5;{n(check_locked)}mov r4,r0;mov r0,r5;{n(unlock)}'
+            f'pe_done:.balign 4;ldr.w pc,[pc,#0];.word {(empty.address + len(empty.stock)) | 1};')
+        pool_teardown_gate = (
+            f'push {{r0-r3,r4,lr}};{n(rt["core_pool_event"])}pop {{r0-r3,r4,lr}};'
+            f'push {{r4,r5,r6,lr}};movs r4,#1;mov r6,r0;{n(inner)}'
+            f'.balign 4;ldr.w pc,[pc,#0];.word {(teardown.address + len(teardown.stock)) | 1};')
+    else:
+        # Z50 (0x100E4EE2): pool_is_empty does not lock/unlock internally; replay its
+        # displaced 12-byte prologue (push/movs/mov/bl inactive/cbz) and never call unlock.
+        # On teardown (0x100E4F1E), replay push/mov/movs/add.w directly.
+        pool_empty_gate = (
+            f'push {{r4,r5,r6,lr}};movs r4,#1;mov r5,r0;{n(p.natives["image_pool_inactive"])}'
+            f'cmp r0,#0;bne pe_inactive;'
+            f'mov r0,r5;{n(rt["core_pool_event"])}'
+            f'.balign 4;ldr.w pc,[pc,#0];.word {(empty.address + len(empty.stock) + 4) | 1};'
+            f'pe_inactive:movs r0,#0;pop {{r4,r5,r6,pc}};')
+        pool_teardown_gate = (
+            f'push {{r0-r3,r4,lr}};{n(rt["core_pool_event"])}pop {{r0-r3,r4,lr}};'
+            f'push.w {{r4-r8,lr}};mov r6,r0;movs r4,#1;add.w r1,r0,r6,lsl #1;'
+            f'.balign 4;ldr.w pc,[pc,#0];.word {(teardown.address + len(teardown.stock)) | 1};')
     codes = dict(
         tick_dispatch=f"ldr.w pc,[pc,#0]; .word {rt['core_tick_dispatch']};",
         overlay_dispatch=f"ldr.w pc,[pc,#0]; .word {rt['core_overlay_dispatch']};",
@@ -298,16 +326,8 @@ def finish(plan):
             f'jg_hit:ldr r0,[sp];mov r1,r4;mov r2,r5;{n(rt["core_jpeg_dispatch"])}'
             f'jg_out:pop {{r0-r3,r5,lr}};push.w {{r4-r8,lr}};movs r6,#1;mov r5,r0;movs r1,#0;'
             f'.balign 4;ldr.w pc,[pc,#0];.word {(gateway.address + len(gateway.stock)) | 1};'),
-        pool_empty_gate=(
-            f'mov r4,r0;mov r0,r5;{n(unlock)}'
-            f'cmp r4,#0;bne pe_done;'
-            f'mov r0,r5;{n(rt["core_pool_event"])}'
-            f'mov r0,r5;{n(inner)}mov r0,r5;{n(check_locked)}mov r4,r0;mov r0,r5;{n(unlock)}'
-            f'pe_done:.balign 4;ldr.w pc,[pc,#0];.word {(empty.address + len(empty.stock)) | 1};'),
-        pool_teardown_gate=(
-            f'push {{r0-r3,r4,lr}};{n(rt["core_pool_event"])}pop {{r0-r3,r4,lr}};'
-            f'push {{r4,r5,r6,lr}};movs r4,#1;mov r6,r0;{n(inner)}'
-            f'.balign 4;ldr.w pc,[pc,#0];.word {(teardown.address + len(teardown.stock)) | 1};'),
+        pool_empty_gate=pool_empty_gate,
+        pool_teardown_gate=pool_teardown_gate,
     )
     for name, src in codes.items():
         plan.put(f[name], assemble(src, f[name], SIZES[name]))
@@ -344,8 +364,8 @@ def finish(plan):
                         max_ticks=BOOT_CLEAR_MAX_TICKS if has_overlay else BOOT_CLEAR_TICKS),
         flags=flags,
         max_mods=MAX_MODS,
-        mod_list=MOD_LIST_PATH[:-1].decode(),
-        booting_guard=BOOTING_PATH[:-1].decode(),
+        mod_list=f'A:\\{p.card_dir}\\MODS\\MODS.LST',
+        booting_guard=f'A:\\{p.card_dir}\\MODS\\.BOOTING',
         functions={**{k: hex(v | 1) for k, v in f.items()},
                    **{k: hex(rt[f'core_{k}']) for k in RT_FUNCTIONS}},
     )

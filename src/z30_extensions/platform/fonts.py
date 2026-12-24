@@ -21,6 +21,7 @@ import struct
 from dataclasses import dataclass, field
 from functools import lru_cache
 from importlib.resources import files
+from types import SimpleNamespace
 
 FONT_TABLE_LITERAL = 0x104530F4
 FONT_TABLE = 0x109F62E4
@@ -48,10 +49,33 @@ EXTRA_INT16 = 0x0200     # one trailing int16 before the contours
 NO_VERTICAL = 0x0400     # no vertical bearings in the bounding box block
 
 
-def font_address(image, font):
-    if image.words(FONT_TABLE_LITERAL, 1)[0] != FONT_TABLE:
+def spec(profile=None):
+    """Font table addresses, count, and coverage JSON for PROFILE (default: Z30 C 1.20)."""
+    f = profile.fonts if profile is not None and profile.fonts else None
+    if f:
+        return SimpleNamespace(
+            FONT_TABLE_LITERAL=f['table_literal'],
+            FONT_TABLE=f['table'],
+            FONT_COUNT=f['count'],
+            FONT_SIZES_LITERAL=f['sizes_literal'],
+            FONT_SIZES=f['sizes'],
+            COVERAGE_JSON=f['coverage_json'],
+        )
+    return SimpleNamespace(
+        FONT_TABLE_LITERAL=FONT_TABLE_LITERAL,
+        FONT_TABLE=FONT_TABLE,
+        FONT_COUNT=FONT_COUNT,
+        FONT_SIZES_LITERAL=FONT_SIZES_LITERAL,
+        FONT_SIZES=FONT_SIZES,
+        COVERAGE_JSON='z30_120_fonts.json',
+    )
+
+
+def font_address(image, font, profile=None):
+    s = spec(profile)
+    if image.words(s.FONT_TABLE_LITERAL, 1)[0] != s.FONT_TABLE:
         raise ValueError('Unexpected stock font table reference')
-    address, = image.words(FONT_TABLE + font * 4, 1)
+    address, = image.words(s.FONT_TABLE + font * 4, 1)
     header = image.read(address, _MAX_HEADER)
     if header[:4] != b'hif\x01' or header[6] != 6:
         raise ValueError(f'Font {font} is not a mapped hif font')
@@ -221,12 +245,13 @@ def encode_glyph(glyph):
     return bytes(out)
 
 
-def font_blob(image, font):
+def font_blob(image, font, profile=None):
     """Raw bytes of a stock CJK font, as long as its entry in the size table."""
-    address, _header = font_address(image, font)
-    if image.words(FONT_SIZES_LITERAL, 1)[0] != FONT_SIZES:
+    s = spec(profile)
+    address, _header = font_address(image, font, profile)
+    if image.words(s.FONT_SIZES_LITERAL, 1)[0] != s.FONT_SIZES:
         raise ValueError('Unexpected stock font size table reference')
-    size, = image.words(FONT_SIZES + font * 4, 1)
+    size, = image.words(s.FONT_SIZES + font * 4, 1)
     return image.read(address, size)
 
 
@@ -396,10 +421,14 @@ def build_font(template_blob, glyphs, *, keep_stock_chars=STOCK_PRESERVED_CHARS)
 
 
 @lru_cache(maxsize=None)
-def coverage(font, extended=True):
+def _load_coverage(json_name, font):
+    data = json.loads(files(__package__).joinpath(json_name).read_text(encoding='utf-8'))
+    return frozenset(cp for first, run in data['fonts'][str(font)] for cp in range(first, first + run))
+
+
+def coverage(font, extended=True, profile=None):
     """Code points the font can draw, including the added glyphs if `extended`."""
-    data = json.loads(files(__package__).joinpath('z30_120_fonts.json').read_text(encoding='utf-8'))
-    stock = frozenset(cp for first, run in data['fonts'][str(font)] for cp in range(first, first + run))
+    stock = _load_coverage(spec(profile).COVERAGE_JSON, font)
     return stock | frozenset(map(ord, extra_glyphs(font))) if extended else stock
 
 

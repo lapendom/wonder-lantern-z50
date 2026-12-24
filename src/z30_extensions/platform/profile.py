@@ -74,6 +74,9 @@ class CameraProfile:
     ram: tuple              # (lo, hi): main cacheable RAM
     card_dir: str           # A:\<card_dir>\WL.PATCH, A:\<card_dir>\MODS
     resident_name: str      # the EG file the camera flashes
+    capacity: int = 0x2940000
+    scatters: tuple = ()    # all scatter tuples when multiple exist (fallback: (self.scatter,))
+    fonts: dict = field(default_factory=dict)       # font table literals, count, coverage JSON
     natives: dict = field(default_factory=dict)     # name -> stock function address
     data: dict = field(default_factory=dict)        # name -> stock data address or firmware value
     anchors: tuple = ()     # hook sites whose stock bytes the build relies on
@@ -82,6 +85,16 @@ class CameraProfile:
     # function with its Thumb bit, a data address or a firmware value). Optional per
     # port: a mod naming something its body does not export is refused at build time.
     exports: dict = field(default_factory=dict)
+
+    def stock_image(self, data):
+        """Construct the StockImage verifier for this profile."""
+        if self.key == 'z30-c1.20':
+            from . import z30_120
+            return z30_120.StockImage(data)
+        if self.key == 'z50-c2.60':
+            from . import z50_0260
+            return z50_0260.StockImage(data)
+        raise ValueError(f'No StockImage implementation for {self.key!r}')
 
     def runtime(self, offset):
         """Runtime address of decoded-EG offset OFFSET (scatter data at its RAM copy)."""
@@ -150,6 +163,12 @@ def z30_c120():
         base=z30_120.BASE, scatter=z30_120.SCATTER, scatter_table=z30_120.BASE + 0x14000,
         code=(0x10020000, 0x10700000), alias=0xCC400000 - 0x10000000, ram=(0xC1800000, 0xC7A00000),
         card_dir='Z30', resident_name='EG209020.BIN',
+        capacity=z30_120.CAPACITY,
+        fonts=dict(
+            table_literal=0x104530F4, table=0x109F62E4, count=25,
+            sizes_literal=0x104530F8, sizes=0x109F6348,
+            coverage_json='z30_120_fonts.json',
+        ),
         natives=dict(
             memset=0x10199C40, memcpy=0x10199BDC,
             set_path=0x1033829E, open=0x103382A2, read=0x10338414, close=0x1033832E,
@@ -166,6 +185,12 @@ def z30_c120():
             setting_read=0x10465984),
         data=dict(
             loader_cell=0xC1832D30,         # +0x0C of the unused page-0 menu record
+            debug_state_cell=0xC1832D40,    # +0x1C of the unused page-0 menu record
+            ptp_lookup_call=0x103066CE,
+            ptp_data_buffer=0x1045AD3C, ptp_data_capacity=0x1045AD50,
+            ptp_data_header=0x1045AD84, ptp_data_out_getter=0x10306D2F,
+            ptp_send_data=0x1045AF5A,
+            pool_empty_locked=True,
             ui_service_phase=0xC181F6FC,
             smp_registry=0xC2ABC8B8, cpu_count=0xC18EB038, ipi_slot=0xC2A1C7F0, ipi_handler=0x100527A8,
             imu_success=0x1021C368, imu_failure=0x1021C2F8,
@@ -178,7 +203,9 @@ def z30_c120():
         anchors=(Anchor('imu_tick', 0x1021C360, bytes.fromhex('fff76afc0128c7d1')),
                  Anchor('pool_is_empty', 0x100CC704, bytes.fromhex('0446284600f0b6f8')),
                  Anchor('pool_teardown', 0x100CC710, bytes.fromhex('70b50124064600f0bbf8')),
-                 Anchor('jpeg_encode', 0x10096EE6, bytes.fromhex('2de9f04101260546 0021'))),
+                 Anchor('jpeg_encode', 0x10096EE6, bytes.fromhex('2de9f04101260546 0021')),
+                 Anchor('ptp_lookup', 0x102F8C74, bytes.fromhex('70b5002406460df028fd')),
+                 Anchor('fw_ver_value', 0x104D0550, bytes.fromhex('f8b50d0014460746'))),
         exports=_z30_c120_exports(),
     )
 
@@ -231,6 +258,13 @@ def z50_c260():
         base=z50_0260.BASE, scatter=z50_0260.SCATTER, scatter_table=z50_0260.BASE + 0x14000,
         code=(0x10020000, 0x10700000), alias=0xCC400000 - 0x10000000, ram=(0xC1800000, 0xC9200000),
         card_dir='Z50', resident_name='EG163020.BIN',
+        capacity=z50_0260.CAPACITY,
+        scatters=z50_0260.SCATTERS,
+        fonts=dict(
+            table_literal=0x10411888, table=0x10917394, count=24,
+            sizes_literal=0x1041188C, sizes=0x109173F4,
+            coverage_json='z50_0260_fonts.json',
+        ),
         natives=dict(
             memset=0x10172F6C, memcpy=0x10173068,
             set_path=0x102E3642, open=0x102E3646, read=0x102E37B8, close=0x102E36D2,
@@ -247,6 +281,12 @@ def z50_c260():
             setting_read=0x1041E0F4),
         data=dict(
             loader_cell=0xC18376EC,         # +0x0C of unused zeroed page-0 menu record (0xC18376E0)
+            debug_state_cell=0xC18376FC,    # +0x1C of unused zeroed page-0 menu record (0xC18376E0)
+            ptp_lookup_call=0x102F8556,
+            ptp_data_buffer=0x10419810, ptp_data_capacity=0x10419824,
+            ptp_data_header=0x10419856, ptp_data_out_getter=0x102F8B0F,
+            ptp_send_data=0x10419A30,
+            pool_empty_locked=False,
             ui_service_phase=0xC181E58C,    # u8: static candidate (0 -> 1/2), confirm on camera
             smp_registry=0xC29913E0, cpu_count=0xC18FFF94, ipi_slot=0xC2974EAC, ipi_handler=0x100527A8,
             imu_success=0x101B0198, imu_failure=0x101B0128,
@@ -259,7 +299,9 @@ def z50_c260():
         anchors=(Anchor('imu_tick', 0x101B0190, bytes.fromhex('fff781fc0128c7d1')),
                  Anchor('pool_is_empty', 0x100E4EE2, bytes.fromhex('70b501240546fff763ff08b1')),
                  Anchor('pool_teardown', 0x100E4F1E, bytes.fromhex('2de9f0410646012400eb4601')),
-                 Anchor('jpeg_encode', 0x100A9EBA, bytes.fromhex('2de9f041012605460021'))),
+                 Anchor('jpeg_encode', 0x100A9EBA, bytes.fromhex('2de9f041012605460021')),
+                 Anchor('ptp_lookup', 0x102E2C84, bytes.fromhex('70b50024064615f064fc')),
+                 Anchor('fw_ver_value', 0x10475450, bytes.fromhex('f8b50d0014460746'))),
         exports=_z50_c260_exports(),
     )
 

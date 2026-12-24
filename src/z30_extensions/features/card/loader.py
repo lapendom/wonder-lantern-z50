@@ -59,6 +59,18 @@ RETRY_UNTIL = 60                    # read failures before this tick retry inste
 DONE = 0x8000
 
 
+def paths(profile):
+    """Card paths for PROFILE (default: A:\\Z30\\..., Z50: A:\\Z50\\...)."""
+    d = profile.card_dir.encode('ascii')
+    return SimpleNamespace(
+        PATH=b'A:\\' + d + b'\\WL.PATCH\0',
+        PATH_SFN=b'A:\\' + d + b'\\WL~1.PAT\0',
+        PATH_PAT=b'A:\\' + d + b'\\WL.PAT\0',
+        SKIP_PATH=b'A:\\' + d + b'\\WL.SKIP\0',
+        LOG_PATH=b'A:\\' + d + b'\\WL.LOG\0',
+    )
+
+
 def addresses(profile):
     """The stock addresses the loader builds against, from a CameraProfile (platform/profile.py)."""
     n, d, imu = profile.natives, profile.data, profile.anchor('imu_tick')
@@ -460,13 +472,14 @@ def sources(f, resident_id, strings, info, table, a=_Z30):
 def add(plan, resident_id, *, cjk_font_table=0, symbol_table=0, debug_cell=0):
     """Install the loader into a resident plan (stock source, normal/reclaimed tail)."""
     a = addresses(plan.profile)
+    p = paths(plan.profile)
     if plan.image.read(a.IMU_SITE, len(a.IMU_STOCK)) != a.IMU_STOCK:
         raise ValueError('Unexpected stock bytes at the IMU hook site')
     if plan.image.words(a.CELL, 1) != (0,):
         raise ValueError('Card loader cell is not zero in stock data')
     strings = dict(
-        path=plan.alloc(PATH), path_sfn=plan.alloc(PATH_SFN), path_pat=plan.alloc(PATH_PAT),
-        skip=plan.alloc(SKIP_PATH), log=plan.alloc(LOG_PATH), log_text=plan.alloc(b'WL.PATCH S=\0'),
+        path=plan.alloc(p.PATH), path_sfn=plan.alloc(p.PATH_SFN), path_pat=plan.alloc(p.PATH_PAT),
+        skip=plan.alloc(p.SKIP_PATH), log=plan.alloc(p.LOG_PATH), log_text=plan.alloc(b'WL.PATCH S=\0'),
     )
     strings['paths'] = plan.alloc(struct.pack('<3I', strings['path'], strings['path_sfn'], strings['path_pat']))
     table = plan.alloc(_crc_table())
@@ -481,10 +494,10 @@ def add(plan, resident_id, *, cjk_font_table=0, symbol_table=0, debug_cell=0):
         plan.put(f[name], assemble(source, f[name], SIZES[name]))
     plan.edit(a.IMU_SITE, jump(a.IMU_SITE, f['stub'], 8), 'card-loader IMU trigger', expected=a.IMU_STOCK)
     plan.features['card_loader'] = dict(
-        site=hex(a.IMU_SITE), cell=hex(a.CELL), path=PATH[:-1].decode(),
-        fallback_paths=[PATH_SFN[:-1].decode(), PATH_PAT[:-1].decode()],
-        skip_path=SKIP_PATH[:-1].decode(),
-        log=LOG_PATH[:-1].decode(), resident_id=hex(resident_id),
+        site=hex(a.IMU_SITE), cell=hex(a.CELL), path=p.PATH[:-1].decode(),
+        fallback_paths=[p.PATH_SFN[:-1].decode(), p.PATH_PAT[:-1].decode()],
+        skip_path=p.SKIP_PATH[:-1].decode(),
+        log=p.LOG_PATH[:-1].decode(), resident_id=hex(resident_id),
         format=FORMAT, version=VERSION, version_code=hex(VERSION_CODE),
         init_abi=INIT_ABI, info=hex(info), info_fields=list(INFO_FIELDS),
         symbol_table=hex(symbol_table),

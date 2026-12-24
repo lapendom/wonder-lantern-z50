@@ -88,10 +88,14 @@ static int file_read(const char *path, void *buf, u32 max, u32 *got);
 static void core_write_log(const wl_loader_info_t *info);
 static volatile u32 g_log_pending;      /* 1: append the mod report to WL.LOG once the loader is done */
 
-static const char g_list_path[] = "A:\\Z30\\MODS\\MODS.LST";
-static const char g_mod_dir[] = "A:\\Z30\\MODS\\";
-static const char g_booting_path[] = "A:\\Z30\\MODS\\.BOOTING";
-static const char g_test_pat_path[] = "A:\\Z30\\TEST.PAT";
+#ifndef RT_CARD_DIR
+#define RT_CARD_DIR "Z30"
+#endif
+
+static const char g_list_path[] = "A:\\" RT_CARD_DIR "\\MODS\\MODS.LST";
+static const char g_mod_dir[] = "A:\\" RT_CARD_DIR "\\MODS\\";
+static const char g_booting_path[] = "A:\\" RT_CARD_DIR "\\MODS\\.BOOTING";
+static const char g_test_pat_path[] = "A:\\" RT_CARD_DIR "\\TEST.PAT";
 
 /* ======================= bus registration / staging / seal ======================= */
 
@@ -469,7 +473,7 @@ void core_load_mods(const wl_loader_info_t *info) {
 #define LOG_KEEP 256u       /* bytes of the loader's line kept in front */
 #define LOG_LINE 96u        /* room per CORE / MOD line */
 
-static const char g_log_path[] = "A:\\Z30\\WL.LOG";
+static const char g_log_path[] = "A:\\" RT_CARD_DIR "\\WL.LOG";
 
 static void log_str(char *buf, u32 *at, const volatile char *s, u32 max) {
     for (u32 k = 0u; k < max && s[k]; ++k) buf[(*at)++] = s[k];

@@ -19,8 +19,8 @@ Stock fonts 0..3 (0x107646D1..0x108275B2) are reclaimed into Plan.pools.
 import struct
 
 from ...platform.fonts import (
-    FONT_COUNT, FONT_SIZES, FONT_SIZES_LITERAL, FONT_TABLE, FONT_TABLE_LITERAL,
     HANS_FONT, HANT_FONT, UNIFIED_CJK_FONTS, build_font, coverage, extra_glyphs, font_blob,
+    spec as font_spec,
 )
 
 
@@ -50,14 +50,16 @@ def add(plan, functions, common=False):
         functions['cjk_font_table'] = plan.resident['cjk_font_table']
         return functions['cjk_font_table']
 
-    pointers = list(plan.image.words(FONT_TABLE, FONT_COUNT))
-    sizes = list(plan.image.words(FONT_SIZES, FONT_COUNT))
+    fs = font_spec(plan.profile)
+    pointers = list(plan.image.words(fs.FONT_TABLE, fs.FONT_COUNT))
+    sizes = list(plan.image.words(fs.FONT_SIZES, fs.FONT_COUNT))
     for dup, canonical in getattr(plan, 'font_aliases', {}).items():
         pointers[dup], sizes[dup] = pointers[canonical], sizes[canonical]
 
-    # Stock fonts 0..3 are contiguous (0x107646D1..0x108275B2, 779.7 KiB).
+    # Stock fonts 0..3 are contiguous (Z30: 0x107646D1..0x108275B2, 779.7 KiB;
+    # Z50: 0x106871E1..0x1074BB7E, 786.4 KiB).
     # Reclaim them after reading font 2's template header/icons from plan.image.
-    template = font_blob(plan.image, HANS_FONT)
+    template = font_blob(plan.image, HANS_FONT, plan.profile)
     stock_cjk_start = pointers[UNIFIED_CJK_FONTS[0]]
     stock_cjk_end = pointers[UNIFIED_CJK_FONTS[-1]] + sizes[UNIFIED_CJK_FONTS[-1]]
     if not plan.card and plan.tail_base == plan.stock_end and stock_cjk_start < stock_cjk_end:
@@ -74,10 +76,10 @@ def add(plan, functions, common=False):
     for font in UNIFIED_CJK_FONTS:
         pointers[font], sizes[font] = unified_addr, len(blob)
 
-    table = plan.alloc(struct.pack(f'<{FONT_COUNT}I', *pointers))
-    size_table = plan.alloc(struct.pack(f'<{FONT_COUNT}I', *sizes))
-    plan.edit(FONT_TABLE_LITERAL, struct.pack('<2I', table, size_table), 'cjk-font-tables',
-              expected=struct.pack('<2I', FONT_TABLE, FONT_SIZES))
+    table = plan.alloc(struct.pack(f'<{fs.FONT_COUNT}I', *pointers))
+    size_table = plan.alloc(struct.pack(f'<{fs.FONT_COUNT}I', *sizes))
+    plan.edit(fs.FONT_TABLE_LITERAL, struct.pack('<2I', table, size_table), 'cjk-font-tables',
+              expected=struct.pack('<2I', fs.FONT_TABLE, fs.FONT_SIZES))
     functions['cjk_font_table'] = table
     plan.features['cjk_fonts'] = dict(
         font_table=hex(table),

@@ -161,7 +161,7 @@ def card_ranges(named_patches, profile=None):
     ranges = []
     for owner, patch in named_patches:
         for e in list(patch.edits) + card.site_edits(patch, profile):
-            target = card.target_address(e.address, len(e.expected))
+            target = card.target_address(e.address, len(e.expected), profile)
             if target is None:
                 raise ValueError(f'{owner} {e.name or hex(e.address)}: not memory the loader writes')
             ranges.append(Range(target, e.expected, f'{owner} {e.name}'.strip()))
@@ -197,28 +197,31 @@ def mod_undo_problems(owner, patch):
 def apply_card(resident_image, named_patches, resident_id, bases=None, profile=None):
     """Load the patches with the reference loader (and write each mod's named sites as its
     SDK entry stub does). Returns the Memory afterwards."""
+    profile = profile or camera_profile.get()
     bases = bases or [card.CHECK_BASES[0] + i * 0x100000 for i in range(len(named_patches))]
-    memory = Memory(resident_image, bases)
+    memory = Memory(resident_image, bases, profile=profile)
     for (owner, patch), base in zip(named_patches, bases):
         try:
-            card.load(patch, memory, base, resident_id)
-            for e in card.site_edits(patch, profile or camera_profile.get(), base):   # the SDK entry stub
-                if memory.read(card.target_address(e.address, len(e.expected)), len(e.expected)) != e.expected:
+            card.load(patch, memory, base, resident_id, profile=profile)
+            for e in card.site_edits(patch, profile, base):   # the SDK entry stub
+                target = card.target_address(e.address, len(e.expected), profile)
+                if memory.read(target, len(e.expected)) != e.expected:
                     raise ValueError(f'site {e.name} does not hold its stock bytes')
-                memory.write(card.target_address(e.address, len(e.expected)), e.replacement)
+                memory.write(target, e.replacement)
         except ValueError as error:
             raise ValueError(f'{owner}: {error}') from None
     return memory
 
 
-def check_card(resident_image, named_patches, resident_id, memory=None):
+def check_card(resident_image, named_patches, resident_id, memory=None, profile=None):
     """Resident memory -> after WL.PATCH and the mods. MEMORY: a Memory the patches were
     loaded into (default: the reference loader here). Returns [code Result, RAM Result]."""
-    ranges = card_ranges(named_patches)
+    profile = profile or camera_profile.get()
+    ranges = card_ranges(named_patches, profile=profile)
     undo = [p for owner, patch in named_patches for p in mod_undo_problems(owner, patch) if owner != 'WL.PATCH']
     if memory is None:
-        memory = apply_card(resident_image, named_patches, resident_id)
-    before = Memory(resident_image)
+        memory = apply_card(resident_image, named_patches, resident_id, profile=profile)
+    before = Memory(resident_image, profile=profile)
     results = []
     for layer, lo, original, modified in (
             ('card code', before.code_lo, before.code, memory.code),
@@ -229,17 +232,19 @@ def check_card(resident_image, named_patches, resident_id, memory=None):
     return results
 
 
-def check_kit(stock, resident_image, resident_report, resident_id, patch_blob, mod_blobs=()):
+def check_kit(stock, resident_image, resident_report, resident_id, patch_blob, mod_blobs=(), profile=None):
     """Every layer of a kit. MOD_BLOBS: [(file name, .PAT bytes)]. Returns a Result list."""
     named = [('WL.PATCH', card.parse(patch_blob))] + [(name, card.parse(blob)) for name, blob in mod_blobs]
-    return [check_resident(stock, resident_image, resident_report)] + check_card(resident_image, named, resident_id)
+    return [check_resident(stock, resident_image, resident_report)] + check_card(
+        resident_image, named, resident_id, profile=profile)
 
 
-def kit_mods(folder, every=False):
+def kit_mods(folder, every=False, profile=None):
     """[(file name, bytes)] of the mods a kit folder loads: the active MODS.LST lines
-    (EVERY: each .PAT in Z30/MODS, parked or not)."""
+    (EVERY: each .PAT in <card_dir>/MODS, parked or not)."""
     from pathlib import Path
-    mods_dir = Path(folder) / 'Z30' / 'MODS'
+    card_dir = profile.card_dir if profile is not None else 'Z30'
+    mods_dir = Path(folder) / card_dir / 'MODS'
     if not mods_dir.is_dir():
         return []
     if every:

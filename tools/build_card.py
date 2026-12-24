@@ -32,7 +32,11 @@ def main():
     p.add_argument('--source', type=Path, required=True)
     p.add_argument('--output', type=Path, required=True)
     p.add_argument('--preset', nargs='+', default=['full'])
-    p.add_argument('--patch-only', action='store_true', help='only Z30/WL.PATCH, for the resident EG in OUTDIR')
+    p.add_argument('--patch-only', action='store_true', help='only <card_dir>/WL.PATCH, for the resident EG in OUTDIR')
+    p.add_argument('--loader-only', action='store_true',
+                   help='only the resident loader EG, its report and <card_dir>/WL-LOADER.JSON')
+    p.add_argument('--safe-probe', action='store_true',
+                   help='with --loader-only: also write a zero-edit WL.PATCH and WL.SKIP safe-mode sentinel')
     p.add_argument('--menu-tab', action='store_true', help='extension menu as an eighth menu tab')
     p.add_argument('--no-banner', action='store_true', help='no ready banner on the live view after loading')
     p.add_argument('--banner-debug', action='store_true',
@@ -42,14 +46,33 @@ def main():
     p.add_argument('--ptp-remote-lv', action='store_true',
                    help='--ptp-xfer plus 0x9FF8 SetRemoteMode, so stock USB live view (0x9201/0x9203) answers')
     a = p.parse_args()
+    if a.safe_probe and not a.loader_only:
+        p.error('--safe-probe needs --loader-only')
     from z30_extensions import card
     try:
-        kit = card.write_kit(a.source, a.preset, a.output, patch_only=a.patch_only, menu_tab=a.menu_tab,
+        kit = card.write_kit(a.source, a.preset, a.output, patch_only=a.patch_only,
+                             loader_only=a.loader_only, menu_tab=a.menu_tab,
                              build_tag=a.build_tag, ready_banner=not a.no_banner,
                              banner_debug=a.banner_debug,
                              ptp_xfer='remote-lv' if a.ptp_remote_lv else a.ptp_xfer)
     except (ValueError, OSError) as error:
         sys.exit(f'{error}')
+    if a.safe_probe:
+        from z30_extensions.assembly import assemble
+        from z30_extensions.platform import profile as camera_profile
+        prof = camera_profile.get(kit['profile'])
+        kp = card.kit_paths(prof)
+        tail = assemble('movs r0, #1; bx lr;', card.LINK_BASE, 4)
+        probe = card.pack(card.CardPatch(kit['resident'].identity, tail, [], edits=[], init=[0]))
+        patch_path = a.output / kp.PATCH_PATH
+        skip_path = a.output / kp.PATCH_PATH.parent / 'WL.SKIP'
+        patch_path.parent.mkdir(parents=True, exist_ok=True)
+        with patch_path.open('xb') as f:
+            f.write(probe)
+        with skip_path.open('xb') as f:
+            f.write(b'safe-mode\n')
+        kit['written'].extend([patch_path, skip_path])
+        kit['patch_bytes'] = len(probe)
     print_kit(kit, a.preset)
 
 
@@ -58,10 +81,12 @@ def print_kit(kit, presets):
     for path in kit['written']:
         if path.suffix == '.BIN':
             print(f'Built {path}: {kit["resident_sha256"]} (resident id {resident.identity:#010x})')
-        elif path.name == 'WL.PATCH':
+        elif path.name == 'WL.PATCH' and c is not None:
             print(f'Built {path}: {kit["patch_bytes"]} bytes, tail {c["tail_bytes"]}, {c["tail_relocs"]} relocations, '
                   f'{c["edits"]} edits ({c["ram_edits"]} in RAM), {c["init_functions"]} load-time functions, '
                   f'presets {", ".join(presets)} (resident id {resident.identity:#010x})')
+        elif path.name in ('WL.PATCH', 'WL.SKIP'):
+            print(f'Built {path}: {path.stat().st_size} bytes (safe probe)')
 
 
 if __name__ == '__main__':

@@ -29,14 +29,18 @@ SIZES = dict(orig=24, hook=128)
 
 
 def add(plan):
-    if plan.image.read(SITE, len(EXPECTED)) != EXPECTED:
+    anchor = plan.profile.anchor('fw_ver_value')
+    site, expected = anchor.address, anchor.stock
+    resume = site + len(expected)
+    fw_ver = plan.profile.firmware.split()[-1]
+    if plan.image.read(site, len(expected)) != expected:
         raise ValueError('Unexpected stock bytes at the firmware version value setter')
     suffix_addr = plan.alloc(SUFFIX + b'\0')
     f = {name: plan.alloc(bytes(size)) for name, size in SIZES.items()}
-    # Stock prologue trampoline; preserves Z flag from movs r5, r1 for 0x104D0558 beq.
+    # Stock prologue trampoline; preserves Z flag from movs r5, r1 for resume beq.
     plan.put(f['orig'], assemble(f'''
         push {{r3-r7,lr}}; mov r4,r2; mov r7,r0; movs r5,r1;
-        .balign 4; ldr.w pc,[pc,#0]; .word {RESUME | 1};
+        .balign 4; ldr.w pc,[pc,#0]; .word {resume | 1};
     ''', f['orig'], SIZES['orig']))
     # Hook: if widget != 0 and *slot_counter == 1, copy stock version + suffix into stack buffer.
     plan.put(f['hook'], assemble(f'''
@@ -51,11 +55,11 @@ def add(plan):
         add sp,#36; pop {{r4-r7,pc}};
         pass: {c('r12', f['orig'] | 1)} bx r12;
     ''', f['hook'], SIZES['hook']))
-    plan.edit(SITE, jump(SITE, f['hook'], len(EXPECTED)), 'firmware version suffix', expected=EXPECTED)
+    plan.edit(site, jump(site, f['hook'], len(expected)), 'firmware version suffix', expected=expected)
     plan.features['firmware_banner'] = dict(
-        site=hex(SITE),
+        site=hex(site),
         suffix=SUFFIX.decode('ascii'),
-        display=f'1.20{SUFFIX.decode("ascii")}',
+        display=f'{fw_ver}{SUFFIX.decode("ascii")}',
         functions={k: hex(v) for k, v in f.items()},
     )
     return f

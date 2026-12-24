@@ -21,9 +21,10 @@ class Plan:
     def __init__(self, source, *, tail_base=None, card=False, resident=None, profile=None):
         from .platform import profile as camera_profile
         self.profile = profile or camera_profile.get()
-        self.image = StockImage(source)
+        self.base = self.profile.base
+        self.image = self.profile.stock_image(source)
         self.source = self.image.data
-        self.stock_end = BASE + len(self.source) - 2
+        self.stock_end = self.base + len(self.source) - 2
         self.tail_base = self.stock_end if tail_base is None else tail_base
         if self.tail_base % 4:
             raise ValueError('Tail base must be aligned to four bytes')
@@ -43,7 +44,7 @@ class Plan:
             raise ValueError('Reclaimed ROM pools are only available in direct/resident EG builds')
         aligned_start = (start + 3) & ~3
         aligned_end = end & ~3
-        if aligned_start < BASE or aligned_end > self.stock_end or aligned_start >= aligned_end:
+        if aligned_start < self.base or aligned_end > self.stock_end or aligned_start >= aligned_end:
             raise ValueError(f'Invalid reclaimed range {start:#x}..{end:#x}')
         for pool in self.pools:
             if not (aligned_end <= pool['start'] or aligned_start >= pool['end']):
@@ -91,7 +92,7 @@ class Plan:
         actual = self.image.read(address, len(replacement))
         if expected is not None and actual != expected:
             raise ValueError(f'Unexpected source instruction/data at {address:#x}')
-        self.edits.append(Edit(self.image.rom(address, len(replacement)) - BASE,
+        self.edits.append(Edit(self.image.rom(address, len(replacement)) - self.base,
                                actual, replacement, name))
 
     def ram_edit(self, address, replacement, expected, name):
@@ -148,15 +149,15 @@ class Plan:
             used = len(pool['buf'])
             if used:
                 start = pool['start']
-                edits.append(Edit(start - BASE, self.image.read(start, used),
+                edits.append(Edit(start - self.base, self.image.read(start, used),
                                   bytes(pool['buf']), f"reclaimed:{pool['name']}"))
             # Wipe any unaligned head/tail bytes and unused remainder of the reclaimed range.
             if pool['start'] > pool['raw_start']:
-                zero_ranges.append((pool['raw_start'] - BASE, pool['start'] - pool['raw_start'],
+                zero_ranges.append((pool['raw_start'] - self.base, pool['start'] - pool['raw_start'],
                                     f"reclaimed-pad:{pool['name']}"))
             unused_start = pool['start'] + used
             if unused_start < pool['raw_end']:
-                zero_ranges.append((unused_start - BASE, pool['raw_end'] - unused_start,
+                zero_ranges.append((unused_start - self.base, pool['raw_end'] - unused_start,
                                     f"reclaimed-unused:{pool['name']}"))
             pool_summary.append({
                 'name': pool['name'],
@@ -166,8 +167,10 @@ class Plan:
                 'used': used,
                 'unused': (pool['raw_end'] - pool['raw_start']) - used,
             })
+        expected_sha256 = STOCK_SHA256 if self.profile.key == 'z30-c1.20' else self.profile.stock_sha256
         output, report = apply_patch(self.source, edits, self.tail,
-                                     expected_sha256=STOCK_SHA256, base=BASE, capacity=CAPACITY,
+                                     expected_sha256=expected_sha256,
+                                     base=self.base, capacity=self.profile.capacity,
                                      zero_ranges=zero_ranges)
         if pool_summary:
             report['reclaimed'] = {
@@ -176,7 +179,7 @@ class Plan:
                 'total_unused': sum(p['unused'] for p in pool_summary),
                 'pools': pool_summary,
             }
-        report.update(model='Nikon Z30', firmware='C 1.20', features=self.features,
+        report.update(model=self.profile.model, firmware=self.profile.firmware, features=self.features,
                       camera_verified=False, status_page_included=False,
                       limitations=['This exact composed image has not been physically tested.',
                                    'CRC and offline instruction execution do not prove boot, display, audio or exposure.'])
