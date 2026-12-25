@@ -281,15 +281,16 @@ def _output_folder(value):
 
 
 def _drive_flags(p):
+    kp = card.kit_paths(card.card_profile(p))
     has_dcim = (p / 'DCIM').is_dir()
     has_z30 = (p / 'Z30').is_dir()
     has_loader_info = (
-        (p / card.LOG_PATH).is_file()
-        or (p / card.LOADER_INFO_PATH).is_file()
-        or (p / card.REPORT_NAME).is_file()
+        (p / kp.LOG_PATH).is_file()
+        or (p / kp.LOADER_INFO_PATH).is_file()
+        or (p / kp.REPORT_NAME).is_file()
     )
-    has_pat = (p / card.PAT_PATH).is_file()
-    has_patch = (p / card.PATCH_PATH).is_file() or has_pat
+    has_pat = (p / kp.PAT_PATH).is_file()
+    has_patch = (p / kp.PATCH_PATH).is_file() or has_pat
     fs = card.volume_filesystem(p)
     return dict(has_dcim=has_dcim, has_z30=has_z30,
                 has_loader_info=has_loader_info, has_patch=has_patch,
@@ -754,7 +755,12 @@ class Api:
                 raise ValueError(f'Invalid LUT slot: {slot}')
         except (TypeError, ValueError) as error:
             return dict(ok=False, key='lut_failed', detail=str(error))
-        target = Path(folder) / card.LUT_DIR / photo_lut.slot_filename(idx)
+        profile = card.card_profile(folder)
+        z50 = profile is not None and profile.key == 'z50-c2.60'
+        if z50 and idx != 1:
+            return dict(ok=False, key='lut_failed', detail='Z50 supports LUT01 only')
+        lut_dir = card.kit_paths(profile).LUT_DIR
+        target = Path(folder) / lut_dir / photo_lut.slot_filename(idx)
         if target.exists() and not overwrite:
             return dict(ok=False, key='lut_exists', detail=str(target))
         if not self._busy.acquire(blocking=False):
@@ -762,6 +768,7 @@ class Api:
         try:
             res = photo_lut.build_yf4_file(
                 cube_path, target, title=(title or '').strip() or None, precise=precise,
+                **({'z50': True} if z50 else {}),
             )
         except (ImportError, ValueError, OSError) as error:
             return dict(ok=False, key='lut_failed', detail=str(error))
@@ -771,7 +778,7 @@ class Api:
             ok=True,
             folder=str(Path(folder)),
             file=str(target),
-            rel=(card.LUT_DIR / photo_lut.slot_filename(idx)).as_posix(),
+            rel=(lut_dir / photo_lut.slot_filename(idx)).as_posix(),
             slot=idx,
             source_size=res['source_size'],
             bytes=res['bytes'],
@@ -794,7 +801,12 @@ class Api:
                 raise ValueError(f'Invalid LUT slot: {slot}')
         except (TypeError, ValueError) as error:
             return dict(ok=False, key='lut_failed', detail=str(error))
-        target = Path(folder) / card.LUT_DIR / photo_lut.slot_filename(idx)
+        profile = card.card_profile(folder)
+        z50 = profile is not None and profile.key == 'z50-c2.60'
+        if z50 and idx != 1:
+            return dict(ok=False, key='lut_failed', detail='Z50 supports LUT01 only')
+        lut_dir = card.kit_paths(profile).LUT_DIR
+        target = Path(folder) / lut_dir / photo_lut.slot_filename(idx)
         if target.exists() and not overwrite:
             return dict(ok=False, key='lut_exists', detail=str(target))
         if not self._busy.acquire(blocking=False):
@@ -804,6 +816,7 @@ class Api:
             final_title = (title or '').strip() or preset['title']
             res = photo_lut.build_dltp_from_cube_text(
                 cube_text, target, title=final_title, source=f'builtin:{preset["id"]}', precise=precise,
+                **({'z50': True} if z50 else {}),
             )
         except (ImportError, ValueError, OSError) as error:
             return dict(ok=False, key='lut_failed', detail=str(error))
@@ -815,7 +828,7 @@ class Api:
             title=final_title,
             folder=str(Path(folder)),
             file=str(target),
-            rel=(card.LUT_DIR / photo_lut.slot_filename(idx)).as_posix(),
+            rel=(lut_dir / photo_lut.slot_filename(idx)).as_posix(),
             slot=idx,
             source_size=res['source_size'],
             bytes=res['bytes'],

@@ -72,6 +72,7 @@ def _call(uc, addr, stack_top, r0=0, r1=0, r2=0, cpsr=None):
             uc.reg_read(UC_ARM_REG_CPSR))
 
 
+@unittest.skipUnless(STOCK_BIN.is_file(), 'needs Z_30_0120.bin')
 def test_custom_disp_runtime_mapping_and_level_get():
     image, report = _build_full()
     assert 'custom_disp' in report['features']

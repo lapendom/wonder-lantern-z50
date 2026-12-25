@@ -343,3 +343,26 @@ def add_movie_limit_uncap(plan, *, movie_limit_ms=NEW_MOVIE_LIMIT_MS, slow_limit
         slow_limit_ms=slow_limit_ms, camera_verified=False,
         note='Test >30 min recording on exFAT on camera first to confirm Z50 muxer index capacity.',
     )
+
+
+# --- 8. grid-3x3: optional 3x3 framing grid (replaces 4x4 count in d8 templates) ---
+
+GRID_3X3_SITES = (
+    0x106627C2, 0x106627CE,
+    0x106627E2, 0x106627EE,
+    0x10662802, 0x1066280E,
+)
+
+
+def add_grid_3x3(plan):
+    stock_u16 = struct.pack('<H', 3)
+    new_u16 = struct.pack('<H', 2)
+    for addr in GRID_3X3_SITES:
+        if plan.image.read(addr, 2) != stock_u16:
+            raise ValueError(f'Unexpected Z50 grid count at {addr:#x}')
+        plan.edit(addr, new_u16, f'Z50 grid-3x3: 4x4 -> 3x3 count at {addr:#x}', stock_u16)
+    plan.features['grid_3x3'] = dict(
+        sites=[hex(a) for a in GRID_3X3_SITES],
+        stock_lines=3, new_lines=2, menu_toggle='d8 Framing grid display',
+        camera_verified=False,
+    )

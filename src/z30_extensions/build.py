@@ -76,6 +76,19 @@ def build(source, preset='full', *, aspect_trace=False, aspect_border=False,
           precapture_jpeg=None, live_photo=None, profile=None):
     """card=True returns (plan, report) without writing an image: card.py turns
     the plan's edits and tail (assembled at tail_base) into an SD-card patch."""
+    if profile is not None and profile.key == 'z50-c2.60':
+        from .features import z50
+        if not card:
+            raise ValueError('Z50 features require a card patch')
+        if any((menu_tab, banner_debug, ptp_xfer, core_api, slow_preview, oversampled_1080p,
+                shot_timing, module_host, ptp_read, evr_hook, imu_hook, face_hook, dsp_hook,
+                afsel_hook, anchor_hook, trkui_hook, win_hook, zone_hook, lensdrv_hook,
+                aspect_trace, aspect_border, aspect_border_diagnostic, aspect_border_lease,
+                aspect_mask, aspect_mask_trial, aspect_native_lv, prune_languages, fn_dial_log,
+                nlog_trial, cmos_window, precapture_jpeg, live_photo)):
+            raise ValueError('Z50 supports standalone card features only, without Z30 runtime options')
+        plan = Plan(source, tail_base=tail_base, card=True, profile=profile)
+        return plan, z50.add_to_plan(plan, preset)
     # module_host is a research option only: the SD module host is no longer a
     # patcher preset; its tools still build it as a page of the menu framework.
     selected, features = resolve_presets(preset)

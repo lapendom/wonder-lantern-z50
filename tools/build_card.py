@@ -51,28 +51,12 @@ def main():
     from z30_extensions import card
     try:
         kit = card.write_kit(a.source, a.preset, a.output, patch_only=a.patch_only,
-                             loader_only=a.loader_only, menu_tab=a.menu_tab,
+                             loader_only=a.loader_only, safe_probe=a.safe_probe, menu_tab=a.menu_tab,
                              build_tag=a.build_tag, ready_banner=not a.no_banner,
                              banner_debug=a.banner_debug,
                              ptp_xfer='remote-lv' if a.ptp_remote_lv else a.ptp_xfer)
     except (ValueError, OSError) as error:
         sys.exit(f'{error}')
-    if a.safe_probe:
-        from z30_extensions.assembly import assemble
-        from z30_extensions.platform import profile as camera_profile
-        prof = camera_profile.get(kit['profile'])
-        kp = card.kit_paths(prof)
-        tail = assemble('movs r0, #1; bx lr;', card.LINK_BASE, 4)
-        probe = card.pack(card.CardPatch(kit['resident'].identity, tail, [], edits=[], init=[0]))
-        patch_path = a.output / kp.PATCH_PATH
-        skip_path = a.output / kp.PATCH_PATH.parent / 'WL.SKIP'
-        patch_path.parent.mkdir(parents=True, exist_ok=True)
-        with patch_path.open('xb') as f:
-            f.write(probe)
-        with skip_path.open('xb') as f:
-            f.write(b'safe-mode\n')
-        kit['written'].extend([patch_path, skip_path])
-        kit['patch_bytes'] = len(probe)
     print_kit(kit, a.preset)
 
 

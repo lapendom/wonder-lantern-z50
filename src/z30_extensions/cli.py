@@ -54,21 +54,21 @@ PRESET_LABELS = {
 }
 
 
-def choose_presets():
+def choose_presets(presets=PRESETS, resolve=resolve_presets):
     """Read a runtime selection without changing firmware on the camera."""
     print('Select presets (combine numbers or names, separated by spaces or commas):')
-    for index, name in enumerate(PRESETS, 1):
-        print(f'  {index}. {name} — {PRESET_LABELS[name]}')
+    for index, name in enumerate(presets, 1):
+        print(f'  {index}. {name} — {PRESET_LABELS.get(name, name)}')
     while True:
         try:
             answer = input('Presets [full]: ').strip()
         except (EOFError, KeyboardInterrupt):
             raise ValueError('Preset selection cancelled') from None
         tokens = answer.replace(',', ' ').split() if answer else ['full']
-        selected = [PRESETS[int(t) - 1] if t.isdigit() and 1 <= int(t) <= len(PRESETS)
+        selected = [presets[int(t) - 1] if t.isdigit() and 1 <= int(t) <= len(presets)
                     else t for t in tokens]
         try:
-            return resolve_presets(selected)[0]
+            return resolve(selected)[0]
         except ValueError as error:
             print(error)
 
@@ -104,7 +104,7 @@ def main(argv=None):
                              'photo-zebra includes an independent photo live-view switch; '
                              'date-stamp and portrait-ui are off until chosen in the camera menu; legacy alias: modular')
     parser.add_argument('--interactive', action='store_true', help='Prompt for presets even when stdin is redirected')
-    parser.add_argument('--source', type=Path, help='Original Z_30_0120.bin, SHA-256 checked before decoding')
+    parser.add_argument('--source', type=Path, help='Original Z_30_0120.bin or Z_50_0260.bin (--card), SHA-256 checked before decoding')
     parser.add_argument('--extracted-eg', action='store_true', help='Developer mode: input is an extracted stock EG module')
     parser.add_argument('--output', type=Path,
                         help='New output path (with --card: a folder); existing files are refused')
@@ -171,13 +171,21 @@ def main(argv=None):
         if args.output.exists() or metadata.exists():
             parser.error('Output or report already exists; choose fresh paths')
     try:
+        presets, resolve = PRESETS, resolve_presets
+        if args.card and prof and prof.key == 'z50-c2.60':
+            from .features import z50
+            presets = z50.PRESETS
+
+            def resolve(names):
+                return names, z50.resolve(names)[0]
+
         selected = args.feature
         if not args.loader_only:
             if args.interactive or (not selected and sys.stdin.isatty()):
-                selected = choose_presets()
+                selected = choose_presets(presets, resolve)
             if not selected:
                 selected = ['full']
-            selected, features = resolve_presets(selected)
+            selected, features = resolve(selected)
             print('Enabled features: ' + ', '.join(features))
         if args.card:
             kit = card.write_kit(args.source, selected, args.output, patch_only=args.patch_only,

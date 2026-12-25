@@ -888,9 +888,26 @@ def dltp_unpermute(payload):
     return out.astype('<u4').tobytes()
 
 
-def compress_yf4_payload_to_dltp(payload, with_stats=False):
+# Z50 reserves eight bytes of the DLTC block padding for a metadata checksum.
+# Leave legacy Z30 output byte-for-byte unchanged.
+Z50_BLOCK_TAG = int.from_bytes(b'Z50D', 'little')
+Z50_CHECK_OFFSET = 2304
+
+
+def valid_z50_block(block):
+    if len(block) < Z50_CHECK_OFFSET + 8:
+        return False
+    tag, checksum = struct.unpack_from('<II', block, Z50_CHECK_OFFSET)
+    return tag == Z50_BLOCK_TAG and checksum == sum(struct.unpack_from('<576I', block)) & 0xffffffff
+
+
+def compress_yf4_payload_to_dltp(payload, with_stats=False, *, z50=False):
     """A 64 MiB YF4 payload ([Y, Cb, Cr, x] entries) as a DLTP payload (DLTP_PAYLOAD_BYTES)."""
     blob, stats = compress_yf4_payload_to_dltc(dltp_permute(payload), with_stats=True, layout='q16')
+    if z50:
+        checksum = sum(struct.unpack_from('<576I', blob)) & 0xffffffff
+        blob = (blob[:Z50_CHECK_OFFSET] + struct.pack('<II', Z50_BLOCK_TAG, checksum)
+                + blob[Z50_CHECK_OFFSET + 8:])
     blob += bytes(DLTP_TRAILER_BYTES)
     return (blob, stats) if with_stats else blob
 
@@ -1008,9 +1025,9 @@ def _write_dltc(header, hdr_len, payload, out_path, source):
                 table_sha256=digest.hex())
 
 
-def _write_dltp(header, hdr_len, payload, out_path, source):
+def _write_dltp(header, hdr_len, payload, out_path, source, *, z50=False):
     """Write header (512 or 1024 B) + DLTP payload. sha256 is of the 64 MiB [Y, Cb, Cr] table."""
-    blob, stats = compress_yf4_payload_to_dltp(payload, with_stats=True)
+    blob, stats = compress_yf4_payload_to_dltp(payload, with_stats=True, z50=z50)
     digest = hashlib.sha256(payload).digest()
     header = bytearray(header)
     struct.pack_into('<4I', header, 0, YF4_MAGIC, DLTP_VERSION, hdr_len, DLTP_PAYLOAD_BYTES)
@@ -1042,16 +1059,18 @@ def read_table_file(yf4_path):
     return data[:hdr_len], hdr_len, payload
 
 
-def build_dltp_from_yf4(yf4_path, out_path):
+def build_dltp_from_yf4(yf4_path, out_path, *, z50=False):
     """Convert a 64 MiB .YF4, a DLTC or a DLTP file into a DLTP .YF4 with the same header."""
     header, hdr_len, payload = read_table_file(yf4_path)
-    return _write_dltp(header, hdr_len, payload, out_path, yf4_path)
+    if z50 and hashlib.sha256(payload).digest() != header[16:48]:
+        raise ValueError('Input table SHA-256 mismatch')
+    return _write_dltp(header, hdr_len, payload, out_path, yf4_path, z50=z50)
 
 
-def build_dltp_from_cube_text(cube_text, out_path, title=None, source='<cube>', *, precise=False):
+def build_dltp_from_cube_text(cube_text, out_path, title=None, source='<cube>', *, precise=False, z50=False):
     """Convert a .cube string into a DLTP .YF4 (1024 B RGB65 header + DLTP payload), the camera's table."""
     header, payload, metadata = _compile_capture(cube_text, title, source, precise)
-    info = _write_dltp(header, len(header), payload, out_path, source)
+    info = _write_dltp(header, len(header), payload, out_path, source, z50=z50)
     return {**metadata, **info}
 
 
@@ -1229,7 +1248,7 @@ def build_yf4_from_np3(np3_path, out_path, title=None):
     return res
 
 
-def build_yf4_file(source_path, out_path, title=None, *, precise=False):
+def build_yf4_file(source_path, out_path, title=None, *, precise=False, z50=False):
     """Convert .NP3 to 1 KiB Direct-ISP RGB65 .YF4, or .cube to the camera's DLTP table."""
     p = Path(source_path)
     if p.suffix.lower() == '.np3':
@@ -1237,7 +1256,8 @@ def build_yf4_file(source_path, out_path, title=None, *, precise=False):
             raise ValueError('Precise capture tables require a .cube input')
         return build_yf4_from_np3(p, out_path, title=title)
     text = p.read_text(encoding='utf-8-sig')
-    return build_dltp_from_cube_text(text, out_path, title=title or p.stem, source=str(p), precise=precise)
+    return build_dltp_from_cube_text(text, out_path, title=title or p.stem, source=str(p), precise=precise,
+                                     **({'z50': True} if z50 else {}))
 
 
 def apply_yf4_plane(y_plane, uv_plane, width, height, y_stride, uv_stride, fmt, table, vu=0):

@@ -26,7 +26,7 @@ Extensibility (v2.4, INIT_ABI 2 — backward-compatible with ABI 1):
 - Failure diagnostics: validate/call_init return the failing address/offset,
   which write_log records as F=<hex> in Z30/WL.LOG.
 
-CELL (+0x0C of the unused page-0 menu record) holds the state:
+Z30 CELL (+0x0C of the unused page-0 menu record) holds the state:
   bits 0-11 tick count while trying; bit 15 done;
   bits 8-11 result code once done; bits 16-31 the tail base on success.
 """
@@ -66,6 +66,7 @@ def paths(profile):
         PATH=b'A:\\' + d + b'\\WL.PATCH\0',
         PATH_SFN=b'A:\\' + d + b'\\WL~1.PAT\0',
         PATH_PAT=b'A:\\' + d + b'\\WL.PAT\0',
+        MODE_PATH=b'A:\\' + d + b'\\WL.RUN\0',
         SKIP_PATH=b'A:\\' + d + b'\\WL.SKIP\0',
         LOG_PATH=b'A:\\' + d + b'\\WL.LOG\0',
     )
@@ -75,7 +76,8 @@ def addresses(profile):
     """The stock addresses the loader builds against, from a CameraProfile (platform/profile.py)."""
     n, d, imu = profile.natives, profile.data, profile.anchor('imu_tick')
     return SimpleNamespace(
-        CELL=d['loader_cell'], UI_SERVICE_PHASE=d['ui_service_phase'],
+        Z50=profile.key == 'z50-c2.60',
+        CELL=0 if profile.key == 'z50-c2.60' else d['loader_cell'], UI_SERVICE_PHASE=d['ui_service_phase'],
         CODE_LO=profile.code[0], CODE_HI=profile.code[1], ALIAS=profile.alias,
         RAM_LO=profile.ram[0], RAM_HI=profile.ram[1],
         MEMSET=n['memset'], MEMCPY=n['memcpy'], SET_PATH=n['set_path'], OPEN=n['open'], READ=n['read'],
@@ -152,10 +154,13 @@ def _crc_table():
 def sources(f, resident_id, strings, info, table, a=_Z30):
     c, call = constant, lambda name: invoke(f[name])
     code = {}
+    # Z50 owns a word in the extended IMU task frame. Stub saves 8 bytes.
+    cell_setup = 'add r0,sp,#32; mov r3,r0;' if a.Z50 else f"movw r3,#{a.CELL & 0xFFFF}; movt r3,#{a.CELL >> 16};"
+    log_frame, file_frame = (164, 140) if a.Z50 else (160, 136)
     code['stub'] = f'''
         push {{r4,r5}}; ldr.w r12,={a.ACCEL_READ | 1}; blx r12; mov r4,r0;
         cmp r4,#1; bne stock;
-        movw r3,#{a.CELL & 0xFFFF}; movt r3,#{a.CELL >> 16}; ldr r3,[r3]; tst r3,#{DONE}; bne stock;
+        {cell_setup} ldr r3,[r3]; tst r3,#{DONE}; bne stock;
         ldr.w r12,={f['load'] | 1}; blx r12;
         stock: mov r0,r4; pop {{r4,r5}}; cmp r0,#1; bne failed;
         ldr.w pc,={a.IMU_SUCCESS | 1};
@@ -338,14 +343,14 @@ def sources(f, resident_id, strings, info, table, a=_Z30):
     '''
     # r0 result, r1 diag_out[4] (base, tail_size, edit_count, detail): one line in Z30/WL.LOG.
     code['write_log'] = f'''
-        push {{r4-r9,lr}}; sub sp,#160; mov r4,r0; mov r9,r1;
+        push {{r4-r9,lr}}; sub sp,#{log_frame}; mov r4,r0; mov r9,r1;
         add r8,sp,#56; {c('r0', strings['log_text'])}
         copy: ldrb r1,[r0],#1; cbz r1,copied; strb r1,[r8],#1; b copy;
         copied: mov r0,r4; movs r2,#4; bl hex; movs r0,#66; bl label;
         ldr r0,[r9,#0]; movs r2,#28; bl hex; movs r0,#84; bl label;
         ldr r0,[r9,#4]; movs r2,#28; bl hex; movs r0,#69; bl label;
         ldr r0,[r9,#8]; movs r2,#28; bl hex; movs r0,#75; bl label;
-        {c('r0', a.CELL)} ldr r0,[r0]; ubfx r0,r0,#0,#12; movs r2,#12; bl hex; movs r0,#86; bl label;
+        {"mov r0,r7;" if a.Z50 else c('r0', a.CELL)} ldr r0,[r0]; ubfx r0,r0,#0,#12; movs r2,#12; bl hex; movs r0,#86; bl label;
         movw r0,#{VERSION_CODE}; movs r2,#12; bl hex; movs r0,#82; bl label;
         {c('r0', resident_id)} movs r2,#28; bl hex; movs r0,#70; bl label;
         ldr r0,[r9,#12]; movs r2,#28; bl hex;
@@ -356,7 +361,7 @@ def sources(f, resident_id, strings, info, table, a=_Z30):
         movs r0,#0; str r0,[sp,#48]; ldr r0,[sp,#8]; add r1,sp,#56; sub r2,r8,r1; add r3,sp,#48; {_n(a.FD_WRITE)}
         mov r0,sp; {_n(a.CLOSE)} b done;
         closefd: ldr r0,[sp,#8]; cmp r0,#0; blt done; {_n(a.FD_CLOSE)}
-        done: add sp,#160; pop {{r4-r9,pc}};
+        done: add sp,#{log_frame}; pop {{r4-r9,pc}};
         label: movs r1,#32; strb r1,[r8],#1; strb r0,[r8],#1; movs r1,#61; strb r1,[r8],#1; bx lr;
         hex: lsr.w r1,r0,r2; and r1,r1,#15; cmp r1,#10; blo digit; adds r1,#7; digit: adds r1,#48;
         strb r1,[r8],#1; subs r2,#4; bpl hex; bx lr;
@@ -367,7 +372,7 @@ def sources(f, resident_id, strings, info, table, a=_Z30):
     # Frame: file obj 0..47, header 48..71, count 72, temp_alloc 76, tail_alloc 80, tail_base 84,
     # scratch 88, sections[8] 92..123, diag_out 124, detail 128.
     code['load_file'] = f'''
-        push {{r4-r11,lr}}; sub sp,#136;
+        push {{r4-r11,lr}}; sub sp,#{file_frame};
         str r1,[sp,#124]; movs r2,#0; str r2,[sp,#76]; str r2,[sp,#80]; str r2,[sp,#84]; str r2,[sp,#128];
         cmp r1,#0; beq skip_clr;
         str r2,[r1,#0]; str r2,[r1,#4]; str r2,[r1,#8]; str r2,[r1,#12];
@@ -430,19 +435,48 @@ def sources(f, resident_id, strings, info, table, a=_Z30):
         fail_diag:
         ldr r1,[sp,#124]; cmp r1,#0; beq ret_out;
         ldr r0,[sp,#128]; str r0,[r1,#12];
-        ret_out: mov r0,r10; add sp,#136; pop {{r4-r11,pc}};
+        ret_out: mov r0,r10; add sp,#{file_frame}; pop {{r4-r11,pc}};
     '''
     # Boot tick entry: waits for START + UI_SERVICE_PHASE, checks A:\Z30\WL.SKIP (safe mode),
     # then tries WL.PATCH / WL~1.PAT / WL.PAT via load_file.
     # Frame: file obj 0..47 (for skip check), diag[4] 48..63.
+    late_retry = f'cmp r1,#{RETRY_UNTIL}; bhs cadence;'
+    mode_check = ''
+    if a.Z50:
+        # A missing/failed open never grants permission. Read one extra byte
+        # to reject longer files. Retry every EVERY ticks until LIMIT so late
+        # card mount does not permanently lock out the loader; no log or patch
+        # access without consent.
+        mode_check = call('mode_ok') + ' cmp r0,#1; bne out;'
+        code['mode_ok'] = f'''
+            push {{r4,lr}}; sub sp,#64; movs r4,#0;
+            mov r0,sp; movs r1,#64; {_n(a.MEMSET)} mvn r0,#0; str r0,[sp,#8];
+            mov r0,sp; {c('r1', strings['mode'])} {_n(a.SET_PATH)}
+            mov r0,sp; movs r1,#0; movs r2,#0; {_n(a.OPEN)}
+            {c('r1', a.SUCCESS)} cmp r0,r1; beq opened;
+            ldr r0,[sp,#8]; cmp r0,#0; blt finish; {_n(a.FD_CLOSE)} b finish;
+            opened: mov r0,sp; add r1,sp,#48; movs r2,#5; add r3,sp,#56; {_n(a.READ)}
+            {c('r1', a.SUCCESS)} cmp r0,r1; bne close;
+            ldr r0,[sp,#56]; cmp r0,#4; bne close;
+            ldr r0,[sp,#48]; {c('r1', int.from_bytes(b'RUN1', 'little'))}
+            cmp r0,r1; bne close;
+            mov r0,sp; add r1,sp,#48; movs r2,#1; add r3,sp,#56; {_n(a.READ)}
+            {c('r1', a.SUCCESS)} cmp r0,r1; bne close;
+            ldr r0,[sp,#56]; cmp r0,#0; bne close; movs r4,#1;
+            close: mov r0,sp; {_n(a.CLOSE)} {c('r1', a.SUCCESS)} cmp r0,r1; beq finish;
+            movs r4,#0;
+            finish: mov r0,r4; add sp,#64; pop {{r4,pc}};
+        '''
+    start_tick = 60 if a.Z50 else START
     code['load'] = f'''
         push {{r4-r7,lr}}; sub sp,#68;
-        {c('r7', a.CELL)} ldr r0,[r7]; tst r0,#{DONE}; bne out;
+        {"mov r7,r0;" if a.Z50 else c('r7', a.CELL)} ldr r0,[r7]; tst r0,#{DONE}; bne out;
         adds r0,#1; str r0,[r7]; ubfx r1,r0,#0,#12;
-        cmp r1,#{START}; blo out; cmp r1,#{LIMIT}; bhs give_up;
-        cmp r1,#{RETRY_UNTIL}; bhs cadence;
+        cmp r1,#{start_tick}; blo out; cmp r1,#{LIMIT}; bhs give_up;
+        {late_retry}
         {c('r2', a.UI_SERVICE_PHASE)} ldrb r2,[r2]; cmp r2,#1; beq cadence; cmp r2,#2; bne out;
-        cadence: sub r1,r1,#{START}; movs r2,#{EVERY}; udiv r3,r1,r2; mls r3,r3,r2,r1; cmp r3,#0; bne out;
+        cadence: sub r1,r1,#{start_tick}; movs r2,#{EVERY}; udiv r3,r1,r2; mls r3,r3,r2,r1; cmp r3,#0; bne out;
+        {mode_check}
         movs r0,#0; str r0,[sp,#48]; str r0,[sp,#52]; str r0,[sp,#56]; str r0,[sp,#60];
         mov r0,sp; movs r1,#48; {_n(a.MEMSET)} mvn r0,#0; str r0,[sp,#8];
         mov r0,sp; {c('r1', strings['skip'])} {_n(a.SET_PATH)}
@@ -475,7 +509,7 @@ def add(plan, resident_id, *, cjk_font_table=0, symbol_table=0, debug_cell=0):
     p = paths(plan.profile)
     if plan.image.read(a.IMU_SITE, len(a.IMU_STOCK)) != a.IMU_STOCK:
         raise ValueError('Unexpected stock bytes at the IMU hook site')
-    if plan.image.words(a.CELL, 1) != (0,):
+    if not a.Z50 and plan.image.words(a.CELL, 1) != (0,):
         raise ValueError('Card loader cell is not zero in stock data')
     strings = dict(
         path=plan.alloc(p.PATH), path_sfn=plan.alloc(p.PATH_SFN), path_pat=plan.alloc(p.PATH_PAT),
@@ -483,7 +517,22 @@ def add(plan, resident_id, *, cjk_font_table=0, symbol_table=0, debug_cell=0):
     )
     strings['paths'] = plan.alloc(struct.pack('<3I', strings['path'], strings['path_sfn'], strings['path_pat']))
     table = plan.alloc(_crc_table())
-    f = {name: plan.alloc(bytes(size)) for name, size in SIZES.items()}
+    sizes = SIZES.copy()
+    if a.Z50:
+        strings['mode'] = plan.alloc(p.MODE_PATH)
+        sizes['mode_ok'] = 256
+        # Replay the non-returning task prologue, preserving offsets 0..23.
+        entry = 0x101B00B0
+        start = plan.alloc(bytes(32))
+        literal, = plan.image.words(0x101B02CC, 1)
+        prologue = f'''
+            sub sp,#32; {constant('r0', literal)} movs r6,#0; str r6,[sp,#24];
+            movw r8,#1000; .balign 4; ldr.w pc,[pc,#0]; .word {entry+11};
+        '''
+        plan.put(start, assemble(prologue, start, 32))
+        plan.edit(entry, jump(entry, start, 10), 'Z50 IMU private frame',
+                  expected=bytes.fromhex('86b08648002640f2e838'))
+    f = {name: plan.alloc(bytes(size)) for name, size in sizes.items()}
     info = plan.alloc(struct.pack(
         f'<{len(INFO_FIELDS)}I',
         INIT_ABI, 4 * len(INFO_FIELDS), f['sync'] | 1, a.CELL, a.POOL_ALLOC | 1, a.POOL_FREE | 1,
@@ -491,10 +540,10 @@ def add(plan, resident_id, *, cjk_font_table=0, symbol_table=0, debug_cell=0):
         f['apply_edits'] | 1, f['load_file'] | 1, symbol_table, debug_cell,
     ))
     for name, source in sources(f, resident_id, strings, info, table, a).items():
-        plan.put(f[name], assemble(source, f[name], SIZES[name]))
+        plan.put(f[name], assemble(source, f[name], sizes[name]))
     plan.edit(a.IMU_SITE, jump(a.IMU_SITE, f['stub'], 8), 'card-loader IMU trigger', expected=a.IMU_STOCK)
     plan.features['card_loader'] = dict(
-        site=hex(a.IMU_SITE), cell=hex(a.CELL), path=p.PATH[:-1].decode(),
+        site=hex(a.IMU_SITE), cell=None if a.Z50 else hex(a.CELL), path=p.PATH[:-1].decode(),
         fallback_paths=[p.PATH_SFN[:-1].decode(), p.PATH_PAT[:-1].decode()],
         skip_path=p.SKIP_PATH[:-1].decode(),
         log=p.LOG_PATH[:-1].decode(), resident_id=hex(resident_id),
@@ -503,4 +552,6 @@ def add(plan, resident_id, *, cjk_font_table=0, symbol_table=0, debug_cell=0):
         symbol_table=hex(symbol_table),
         functions={k: hex(v) for k, v in f.items()},
     )
+    if a.Z50:
+        plan.features['card_loader'].update(state_storage='IMU SP+24', mode=p.MODE_PATH[:-1].decode(), mode_token='RUN1')
     return f

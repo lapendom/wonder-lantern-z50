@@ -24,7 +24,7 @@ COMMON_FLAGS = [
     '-Os', '-mthumb', '-mcpu=cortex-a9', '-mfloat-abi=soft',
     '-Wall', '-Wextra', '-Werror',
     '-fpie', '-fvisibility=hidden', '-ffreestanding', '-fno-builtin',
-    '-fno-jump-tables', '-fno-tree-switch-conversion', '-nostdlib',
+    '-fno-jump-tables', '-nostdlib',
 ]
 TARGETS = {
     'precapture': (Z50_DIR / 'jpeg_queue_z50.c', 'pc_begin', ['-DPC_TRACE=0'], 16384),
@@ -41,7 +41,7 @@ def find_toolchain():
     objcopy = shutil.which('arm-none-eabi-objcopy', path=env_path)
     nm = shutil.which('arm-none-eabi-nm', path=env_path)
     if gcc and objcopy and nm:
-        return [gcc, '-nostartfiles'], objcopy, nm
+        return [gcc, '-nostartfiles', '-fno-tree-switch-conversion'], objcopy, nm
     clang = shutil.which('clang', path=env_path)
     lobj = shutil.which('llvm-objcopy', path=env_path)
     lnm = shutil.which('llvm-nm', path=env_path)
@@ -52,11 +52,20 @@ def find_toolchain():
 
 
 def unmapped_count():
-    txt = HEADERS.read_text(encoding='utf-8')
-    m = re.search(r'#define\s+Z50_UNMAPPED_COUNT\s+(\d+)', txt)
-    if not m:
-        raise ValueError(f'Missing Z50_UNMAPPED_COUNT in {HEADERS}')
-    return int(m.group(1))
+    """Refuse malformed entries or stale hand-maintained counts before compiling."""
+    text = HEADERS.read_text(encoding='utf-8')
+    entries = {}
+    for name, value in re.findall(r'^\s*#\s*define\s+(Z50_\w+)[ \t]+([^\n]+)', text, re.M):
+        token = value.split('/*')[0].split('//')[0].strip()
+        if name in entries or not re.fullmatch(r'(?:0[xX][\da-fA-F]+|[0-9]+)[uU]?', token):
+            raise ValueError(f'Invalid or duplicate Z50 macro: {name}')
+        entries[name] = int(token.rstrip('uU'), 0)
+    verified = entries.pop('Z50_VERIFIED_COUNT', None)
+    declared = entries.pop('Z50_UNMAPPED_COUNT', None)
+    missing = sum(value == 0 for value in entries.values())
+    if declared != missing or verified != len(entries) - missing or not entries:
+        raise ValueError(f'Stale Z50 counts: found {missing} unmapped in {len(entries)} addresses')
+    return missing
 
 
 def compile_one(name, audit):

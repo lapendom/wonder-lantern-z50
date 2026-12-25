@@ -287,7 +287,7 @@ def z50_c260():
             ptp_data_header=0x10419856, ptp_data_out_getter=0x102F8B0F,
             ptp_send_data=0x10419A30,
             pool_empty_locked=False,
-            ui_service_phase=0xC181E58C,    # u8: static candidate (0 -> 1/2), confirm on camera
+            ui_service_phase=0xC181E58C,    # u8: getter 0x10418FD4 -> 0/1/2 (0xC181E58E is +2 sub-state cleared on menu)
             smp_registry=0xC29913E0, cpu_count=0xC18FFF94, ipi_slot=0xC2974EAC, ipi_handler=0x100527A8,
             imu_success=0x101B0198, imu_failure=0x101B0128,
             fs_success=0x04390080, fs_create=0x301,

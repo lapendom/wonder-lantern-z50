@@ -29,7 +29,7 @@ typedef uint8_t u8;
 #define PROFILE BYTE(Z50_PROFILE)
 #define POOL_BASE(id) WORD(Z50_POOL_BASE+(id)*4u)
 #define P3_HANDLE WORD(Z50_TBD_C18C7558)
-#define PHASE BYTE(Z50_TBD_C18A6811)      // CaptureService: 9 = live view idle
+#define PHASE BYTE(Z50_PHASE)             // CaptureService: 9 = live view idle (0xc18c05f8 + 1)
 #define KEEP_P3 BYTE(Z50_TBD_C18A683D)
 #define PENDING WORD(Z50_TBD_C18A7028)    // stock callbacks still outstanding
 #define FILE_SLOT Z50_FILE_SLOT
@@ -192,7 +192,11 @@ void lp_encoder(struct live *s,u32 event,u32 arg) {
 
 // ---- Memory profile, changed only inside the CaptureService task. ----
 
-static int left(void) { return PROFILE==2 && !POOL_BASE(0x2e) && !POOL_BASE(0x34) && !P3_HANDLE; }
+// Z50 C 2.60 Profile 2 (0x11369fa4) and Profile 3 (0x1136a118) BOTH allocate pools 0x2e and 0x34.
+// Profile-2-only: 0x2f (0xc000000). Profile-3-only: 0x30 (0x400000), 0x31 (0x5800000), 0x32 (0x600000).
+static int left(void) {
+    return PROFILE==2 && POOL_BASE(0x2f) && !POOL_BASE(0x30) && !POOL_BASE(0x31) && !POOL_BASE(0x32) && !P3_HANDLE;
+}
 static u32 enter(void) {
     if (PROFILE!=2 || KEEP_P3 || PHASE!=9) return P3_REFUSED;
     u32 req[8];
@@ -200,7 +204,8 @@ static u32 enter(void) {
     FW(Z50_P3_FILL_REQ,void,u32,u32,u32 *)(3,0,req);
     if (!FW(Z50_P3_CHECK_PROF,u32,u32 *)(req)) return P3_REFUSED;
     u32 ok=FW(Z50_P3_APPLY_PROF,u32,u32 *)(req);
-    if (!ok || PROFILE!=3 || !POOL_BASE(0x1d) || !POOL_BASE(0x2e) || !POOL_BASE(0x34) || !P3_HANDLE)
+    if (!ok || PROFILE!=3 || !POOL_BASE(0x1d) || !POOL_BASE(0x2e) || !POOL_BASE(0x30) || !POOL_BASE(0x31)
+        || !POOL_BASE(0x32) || !POOL_BASE(0x34) || !P3_HANDLE)
         return P3_PARTIAL;
     KEEP_P3=3;
     return P3_OK;
@@ -211,7 +216,7 @@ static u32 leave(void) {
     if (PROFILE!=3) { KEEP_P3=0; return P3_MOVIE; }                      // e.g. playback took over
     if (attr(0x188c)) return P3_MOVIE;
     if (PHASE!=9) return P3_RETRY;
-    FW(Z50_TBD_101642BC,void,void)();
+    FW(Z50_P3_LEAVE,void,void)();
     if (PROFILE!=2) return P3_RETRY;
     KEEP_P3=0;
     return left() ? P3_OK:P3_RETRY;

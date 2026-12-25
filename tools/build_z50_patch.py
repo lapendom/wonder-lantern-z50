@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Wonder Lantern Z30 contributors
 # https://github.com/WonderLantern/wonder-lantern-z30
-"""Build Nikon Z50 C 2.60 Phase 3 WL.PATCH files against an existing resident EG.
+"""Build Nikon Z50 C 2.60 WL.PATCH files against an existing resident EG.
 
 Usage:
   python tools/build_z50_patch.py --source Z_50_0260.bin \
       --resident output/z50-flash-test \
       --output output/z50-phase3/Z50/WL.PATCH \
-      [--feature phase3-all | m900 mtp-fast wifi-5ghz video-rot focal-length bitrate-uncap movie-limit-uncap]
+      [--feature phase3-all | all | photo-lut | starlight-low | ...]
 """
 import argparse
 import hashlib
@@ -32,8 +32,12 @@ def main():
     p.add_argument('--overwrite', action='store_true')
     a = p.parse_args()
 
-    if a.output.exists() and not a.overwrite:
-        sys.exit(f'Refusing to overwrite {a.output} (pass --overwrite)')
+    if a.output.suffix.lower() == '.json':
+        p.error('Patch output must differ from its JSON report')
+    paths = card.patch_paths(a.output)
+    for path in [*paths, a.output.with_suffix('.json')]:
+        if path.exists() and not a.overwrite:
+            sys.exit(f'Refusing to overwrite {path} (pass --overwrite)')
     spec, stock = container.extract_any_eg(a.source.read_bytes())
     if spec.key != 'z50-c2.60':
         sys.exit(f'Expected Nikon Z50 C 2.60 container, got {spec.key}')
@@ -48,7 +52,7 @@ def main():
         sys.exit('Reverse-restore check failed: ' + '; '.join(problems))
 
     a.output.parent.mkdir(parents=True, exist_ok=True)
-    a.output.write_bytes(blob)
+    card.write_patch_files(paths, blob, a.overwrite)
     report = dict(
         profile=z50.key,
         resident_id=hex(resident.identity),
@@ -62,7 +66,8 @@ def main():
         restore=[r.describe() for r in checks],
         camera_verified=False,
     )
-    a.output.with_suffix('.json').write_text(json.dumps(report, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
+    with a.output.with_suffix('.json').open('w' if a.overwrite else 'x', encoding='utf-8') as f:
+        f.write(json.dumps(report, indent=2, ensure_ascii=False) + '\n')
     print(f'Built {a.output}: {len(blob)} bytes, tail={len(patch.tail)} B, '
           f'{len(patch.relocs)} relocs, {len(patch.edits)} edits')
     print(f'Features: {", ".join(info["enabled_features"])}')

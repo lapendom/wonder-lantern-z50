@@ -38,18 +38,21 @@ def main():
                         help='Build a 1 KiB EXPEED 6 Direct-ISP RGB65 .YF4 instead of a 3D LUT')
     parser.add_argument('--precise', action='store_true',
                         help='Sample the original .cube in float64 for capture (experimental, DLTP only)')
+    parser.add_argument('--z50', action='store_true', help='Include the required Z50 DLTP metadata checksum')
     args = parser.parse_args()
+    if args.z50 and args.direct_isp:
+        parser.error('--z50 requires a DLTP table')
     if args.precise and (args.direct_isp or args.cube.suffix.lower() != '.cube'):
         parser.error('--precise requires .cube input and DLTP output')
     if args.direct_isp:
         text = args.cube.read_text(encoding='utf-8')
         info = build_rgb65_isp_yf4_from_cube_text(text, args.output, title=args.title, source=args.cube.name)
     elif args.cube.suffix.lower() == '.yf4':
-        info = build_dltp_from_yf4(args.cube, args.output)
+        info = build_dltp_from_yf4(args.cube, args.output, z50=args.z50)
     else:
         text = args.cube.read_text(encoding='utf-8-sig')
         info = build_dltp_from_cube_text(text, args.output, title=args.title, source=args.cube.name,
-                                         precise=args.precise)
+                                         precise=args.precise, z50=args.z50)
     keep = ('source', 'output', 'bytes', 'table_sha256', 'dict_entries', 'used_bytes', 'literal', 'copy_above')
     print(json.dumps({k: info[k] for k in keep if k in info}, indent=2, ensure_ascii=False))
 

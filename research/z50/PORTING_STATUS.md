@@ -5,16 +5,16 @@
   - `research/precapture/jpeg_queue.c`
   - `research/live_photo/live_photo.c`
 - **Z50 parameterized ports**:
-  - [z50_addrs.h](z50_addrs.h) — **52 verified**, **60 unmapped (`0x00000000u`)**
+  - [z50_addrs.h](z50_addrs.h) — **54 verified**, **58 unmapped (`0x00000000u`)**
   - [jpeg_queue_z50.c](jpeg_queue_z50.c) — Pre-capture controller port
   - [live_photo_z50.c](live_photo_z50.c) — Live Photo controller port
 
 ## Safety Guard
 
-Both `jpeg_queue_z50.c` and `live_photo_z50.c` **refuse to compile** unless `-DZ50_ALLOW_INCOMPLETE_STUB=1` is passed, because `60` addresses are still `0x00000000u`.
+Both `jpeg_queue_z50.c` and `live_photo_z50.c` **refuse to compile** unless `-DZ50_ALLOW_INCOMPLETE_STUB=1` is passed, because `58` addresses are still `0x00000000u`.
 Use `tools/build_z50_payloads.py --audit-compile` to verify strict `-Wall -Wextra -Werror` PIC compilation at two link bases (`0x24000000` and `0xC3456000`).
 
-## Verified Z50 C 2.60 Addresses (52)
+## Verified Z50 C 2.60 Addresses (54)
 
 | Macro | Z50 C 2.60 | Z30 C 1.20 | Evidence |
 | --- | --- | --- | --- |
@@ -55,6 +55,8 @@ Use `tools/build_z50_payloads.py --audit-compile` to verify strict `-Wall -Wextr
 | `Z50_P3_APPLY_PROF` | `0x10121d4a` | `0x1014166e` | switches memory profile (releases old / allocs new) |
 | `Z50_P3_CHECK_PROF` | `0x10121cde` | `0x10141602` | checks req[0] vs PROFILE & pool_is_empty(0..0x50) |
 | `Z50_P3_FILL_REQ` | `0x1013aefe` | `0x101521a6` | fills profile switch req(mode, sub, req) @ 0x1013eed6 |
+| `Z50_P3_LEAVE` | `0x10149d68` | `0x101642bc` | void(void): 0x10127596 -> FILL_REQ -> CHECK -> APPLY -> clr 0xc18c0607 |
+| `Z50_PHASE` | `0xc18c05f9` | `0xc18a6811` | 0xc18c05f8 + 1; 7 sites compare byte == 9 |
 | `Z50_POOL_ALLOC` | `0x10172348` | `0x10211f4c` | profile.natives[pool_alloc] |
 | `Z50_POOL_BASE` | `0xc261edbc` | `0xc2664734` | ldr [POOL_BASE, idx<<2] @ 0x101224d0, 0x10121cfc |
 | `Z50_POOL_FREE` | `0x1017235a` | `0x10211f5e` | profile.natives[pool_free] |
@@ -67,7 +69,7 @@ Use `tools/build_z50_payloads.py --audit-compile` to verify strict `-Wall -Wextr
 | `Z50_TASK_CREATE` | `0x10172c6a` | `0x10219876` | task_create prologue verified |
 | `Z50_TASK_START` | `0x10172c64` | `0x10199cd6` | ldr r0,[r0]; b.w 0x10035e6c |
 | `Z50_TASK_TRAMPOLINE` | `0x10172c60` | `0x1021986c` | ldr r1,[r1,#4]; bx r1 verified |
-| `Z50_UI_PHASE` | `0xc181e58c` | `0xc181f6fc` | profile.data[ui_service_phase] |
+| `Z50_UI_PHASE` | `0xc181e58c` | `0xc181f6fc` | getter 0x10418fd4 -> 0/1/2 (+2 0xc181e58e is menu-cleared sub-state) |
 | `Z50_VIEW_KIND` | `0xc182c574` | `0xc18292ac` | profile.data[view_kind] |
 | `Z50_WAI_FLG_TMO` | `0x101731ea` | `0x10199e4e` | wai_flg with timeout verified |
 
@@ -82,7 +84,7 @@ Use `tools/build_z50_payloads.py --audit-compile` to verify strict `-Wall -Wextr
 ### Live Photo (`live_photo_z50.c`)
 - **P3 memory profile & 1080p source**: Z30 `0x10099434` (`GATE`), `0x100edf18` (`QUEUE`), `0x10141602/6e`, `0x101521a6`, `0x101642bc`, `PROFILE`, `POOL_BASE`, `P3_HANDLE`, `PHASE`, `KEEP_P3`, `PENDING`.
 - **H.264 encoder & stop timer**: Z30 `0x102bbed8..0x102bbef4`, `ENC`, `ENC_ACK`, `FRAME`, `ENCODER`, `TIMER`, `0x105159c0/a3e` (Z50 candidates `0x10286774` / `0x10288c40`).
-- **CaptureService queue, DMA & DCF path getter**: `Z50_QUEUE_SEND`/`Z50_CAPSVC_QUEUE`/`Z50_CAPSVC_FLAG` are now mapped — note Z50's CaptureService queue item is **76 B (`0x4c`, `item[19]`)**, NOT Z30's 92 B (`0x5c`)! Remaining: `Z50_TBD_C18A6811` (`PHASE`), `Z50_TBD_C18A683D` (`KEEP_P3`), `Z50_TBD_C18A7028` (`PENDING`), `Z50_TBD_101E2772` (`DMA`), `Z50_TBD_101E389C` (`keys`), `Z50_TBD_101993DE` (`card_ready`).
+- **CaptureService queue, DMA & DCF path getter**: `Z50_QUEUE_SEND`/`Z50_CAPSVC_QUEUE`/`Z50_CAPSVC_FLAG`/`Z50_P3_LEAVE`/`Z50_PHASE` are now mapped — note Z50's CaptureService queue item is **76 B (`0x4c`, `item[19]`)**, NOT Z30's 92 B (`0x5c`), AND Z50 Profile 2 (`0x11369fa4`) & Profile 3 (`0x1136a118`) **both** allocate `pool 0x2e` and `pool 0x34` (Profile-2-only: `0x2f`; Profile-3-only: `0x30/0x31/0x32`). Remaining 8 unmapped: `Z50_TBD_C18A683D` (`KEEP_P3`, strong candidate `0xc18c0607`), `Z50_TBD_C18C7558` (`P3_HANDLE`, candidates `0xc18db664`/`0xc18db668`), `Z50_TBD_C18A7028` (`PENDING`), `Z50_TBD_101E2772` (`DMA`), `Z50_TBD_101E389C` (`keys`), `Z50_TBD_101993DE` (`card_ready`), `Z50_TBD_105159C0` / `Z50_TBD_10515A3E` (enc power).
 - **On-camera logs** confirming P3 enter/exit latency, 1080p frame rate, SPS/PPS framing, and stop-timer behavior on Z50.
 
 ### Verified Hook Sites Ready for Z50

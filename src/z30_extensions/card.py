@@ -219,7 +219,8 @@ def find_relocs(a, b, delta, where='tail'):
 
 # --- resident firmware -------------------------------------------------------
 
-def _resident_plan(source, identity, *, prune_languages=True, resident_assets=None, profile=None):
+def _resident_plan(source, identity, *, prune_languages=True, resident_assets=None, profile=None,
+                   include_cjk=True, banner_suffix=None):
     from .platform import fonts as zfonts
     from .platform import profile as camera_profile
     profile = profile or camera_profile.get()
@@ -229,65 +230,71 @@ def _resident_plan(source, identity, *, prune_languages=True, resident_assets=No
     banner_bytes = resident_banner(profile)
     banner = plan.alloc(banner_bytes)
     functions = {}
-    cjk_fonts.add(plan, functions, common=True)
-    font_info = plan.features['cjk_fonts']
-    font_table_bytes = zfonts.spec(profile).FONT_COUNT * 4
-    sym_entries = [
-        ('cjk_font_table', functions['cjk_font_table'], font_table_bytes),
-        ('cjk_font_sizes', int(font_info['size_table'], 16), font_table_bytes),
-        ('cjk_unified_font', int(font_info['unified_font'], 16), font_info['unified_size']),
-        ('banner', banner, len(banner_bytes)),
-    ]
+    sym_entries = []
+    font_table = 0
+    if include_cjk:
+        cjk_fonts.add(plan, functions, common=True)
+        font_info = plan.features['cjk_fonts']
+        font_table_bytes = zfonts.spec(profile).FONT_COUNT * 4
+        font_table = functions['cjk_font_table']
+        sym_entries.extend([
+            ('cjk_font_table', font_table, font_table_bytes),
+            ('cjk_font_sizes', int(font_info['size_table'], 16), font_table_bytes),
+            ('cjk_unified_font', int(font_info['unified_font'], 16), font_info['unified_size']),
+        ])
+    sym_entries.append(('banner', banner, len(banner_bytes)))
     asset_addrs = {}
     for name, payload in sorted((resident_assets or {}).items()):
         addr = plan.alloc(payload)
         sym_entries.append((name, addr, len(payload)))
         asset_addrs[name] = addr
     symbol_table = plan.alloc(card_loader.pack_symbol_table(sym_entries))
-    dbg = debug_ptp.spec(profile)
-    loader_f = card_loader.add(plan, identity, cjk_font_table=functions['cjk_font_table'],
-                               symbol_table=symbol_table, debug_cell=dbg.DEBUG_STATE_CELL)
-    debug_ptp.add(plan, load_file_fn=loader_f['load_file'])
-    firmware_banner.add(plan)
+    dbg = None if profile.key == "z50-c2.60" else debug_ptp.spec(profile)
+    loader_f = card_loader.add(plan, identity, cjk_font_table=font_table,
+                               symbol_table=symbol_table, debug_cell=dbg.DEBUG_STATE_CELL if dbg else 0)
+    if dbg:
+        debug_ptp.add(plan, load_file_fn=loader_f['load_file'])
+    firmware_banner.add(plan, suffix=banner_suffix)
     symbols = dict(
-        cjk_font_table=functions['cjk_font_table'],
         banner=banner,
         symbol_table=symbol_table,
         loader_info=int(plan.features['card_loader']['info'], 16),
-        debug_state_cell=dbg.DEBUG_STATE_CELL,
+        **(dict(cjk_font_table=font_table) if include_cjk else {}),
+        **(dict(debug_state_cell=dbg.DEBUG_STATE_CELL) if dbg else {}),
         **asset_addrs,
     )
     return plan, symbols
 
 
-def _capabilities(profile=None, *, pruned=True):
+def _capabilities(profile=None, *, pruned=True, include_cjk=True):
     from .platform import profile as camera_profile
     from .platform.fonts import CJK_FONTS, extra_glyphs
     profile = profile or camera_profile.get()
     lp = card_loader.paths(profile)
-    dbg = debug_ptp.spec(profile)
+    dbg = None if profile.key == "z50-c2.60" else debug_ptp.spec(profile)
     return dict(
         format=FORMAT, loader_version=card_loader.VERSION, host_firmware=profile.firmware,
         profile=profile.key,
         sections=list(card_loader.SECTIONS),
         init_abi=card_loader.INIT_ABI, info_fields=list(card_loader.INFO_FIELDS),
-        universal_patch=True, unified_cjk=True,
+        universal_patch=True, unified_cjk=include_cjk,
         safe_mode_skip=lp.SKIP_PATH[:-1].decode(),
-        dev_gate=dbg.DEV_PATH[:-1].decode(),
+        dev_gate=dbg.DEV_PATH[:-1].decode() if dbg else None,
         debug_opcodes=dict(
             read_mem=hex(debug_ptp.OP_READMEM), begin=hex(debug_ptp.OP_BEGIN),
             chunk=hex(debug_ptp.OP_CHUNK), commit=hex(debug_ptp.OP_COMMIT),
             abort=hex(debug_ptp.OP_ABORT), read=hex(debug_ptp.OP_READ),
             poke=hex(debug_ptp.OP_POKE), load_patch=hex(debug_ptp.OP_LOADPAT),
-        ),
+        ) if dbg else {},
         kept_languages=list(prune_langs.KEPT_LANG_IDS) if pruned else [],
         code=[hex(profile.code[0]), hex(profile.code[1])],
         ram=[hex(profile.ram[0]), hex(profile.ram[1])],
-        glyphs={str(font): ''.join(sorted(extra_glyphs(font))) for font in CJK_FONTS},
+        glyphs={str(font): ''.join(sorted(extra_glyphs(font))) for font in CJK_FONTS} if include_cjk else {},
     )
 
 
-def build_resident(source, *, prune_languages=None, resident_assets=None, profile=None):
+def build_resident(source, *, prune_languages=None, resident_assets=None, profile=None, include_cjk=True,
+                   banner_suffix=None):
     """Stock plus everything boot needs before a card can be read, and the loader.
 
     The resident id is the CRC32 of the resident edits and tail built with id 0;
@@ -299,20 +306,24 @@ def build_resident(source, *, prune_languages=None, resident_assets=None, profil
     if prune_languages is None:
         prune_languages = (profile.key == 'z30-c1.20')
     plan, symbols = _resident_plan(source, 0, prune_languages=prune_languages,
-                                   resident_assets=resident_assets, profile=profile)
+                                   resident_assets=resident_assets, profile=profile,
+                                   include_cjk=include_cjk, banner_suffix=banner_suffix)
     identity = binascii.crc32(
         bytes(plan.tail)
         + b''.join(struct.pack('<I', p['start']) + bytes(p['buf']) for p in plan.pools)
         + b''.join(struct.pack('<I', e.offset) + e.replacement for e in plan.edits))
     plan, symbols = _resident_plan(source, identity, prune_languages=prune_languages,
-                                   resident_assets=resident_assets, profile=profile)
+                                   resident_assets=resident_assets, profile=profile,
+                                   include_cjk=include_cjk, banner_suffix=banner_suffix)
     image, report = plan.finish()
-    capabilities = _capabilities(profile, pruned=prune_languages)
+    capabilities = _capabilities(profile, pruned=prune_languages, include_cjk=include_cjk)
     banner_bytes = resident_banner(profile)
     report.update(card_resident=True, profile=profile.key, resident_id=hex(identity),
                   banner=banner_bytes[:-1].decode(),
                   resident_symbols={k: hex(v) for k, v in symbols.items()},
                   capabilities=capabilities)
+    if not include_cjk:
+        report['include_cjk'] = False
     return Resident(identity, image, symbols, capabilities, report)
 
 
@@ -340,13 +351,14 @@ def _check_capabilities(plan, resident):
     for address, expected, _, name in plan.ram_edits:
         if not (lo <= address and address + len(expected) <= hi):
             raise ValueError(f'{name}: {address:#x} is outside the RAM the resident loader writes')
-    from .platform.fonts import CJK_FONTS, coverage
-    for font in CJK_FONTS:
-        have = coverage(font, False, plan.profile) | set(map(ord, caps['glyphs'].get(str(font), '')))
-        missing = ''.join(sorted(c for c in cjk_fonts.label_chars(font) if ord(c) not in have))
-        if missing:
-            raise ValueError(f'Labels need characters the resident fonts lack ({missing}): '
-                             'build a new resident EG and flash it')
+    if plan.profile.key != 'z50-c2.60' or 'cjk_fonts' in plan.features:
+        from .platform.fonts import CJK_FONTS, coverage
+        for font in CJK_FONTS:
+            have = coverage(font, False, plan.profile) | set(map(ord, caps['glyphs'].get(str(font), '')))
+            missing = ''.join(sorted(c for c in cjk_fonts.label_chars(font) if ord(c) not in have))
+            if missing:
+                raise ValueError(f'Labels need characters the resident fonts lack ({missing}): '
+                                 'build a new resident EG and flash it')
 
 
 # --- card patch ---------------------------------------------------------------
@@ -355,6 +367,11 @@ def build_card(source, preset, resident, menu_tab=False, build_tag='dev', ready_
                ptp_xfer=False, universal=False, core_api=False, slow_preview=False, oversampled_1080p=False,
                shot_timing=False, profile=None):
     """Link the preset at LINK_BASE, derive relocations, check them at a third base."""
+    from .platform import profile as camera_profile
+    key = resident.capabilities.get('profile', 'z30-c1.20')
+    profile = profile or camera_profile.get(key)
+    if profile.key != key:
+        raise ValueError('Resident and requested camera profiles differ')
     links = {}
     for base in (LINK_BASE,) + CHECK_BASES:
         plan, report = build(source, preset, card=True, tail_base=base, resident=resident.symbols,
@@ -365,6 +382,9 @@ def build_card(source, preset, resident, menu_tab=False, build_tag='dev', ready_
         links[base] = plan
     first, second, third = (links[b] for b in (LINK_BASE,) + CHECK_BASES)
     patch, summary = link_plans(first, second, third, resident, universal)
+    if profile.key == 'z50-c2.60':
+        # Diagnostic entry points must be relative to LINK_BASE, not the last verification link.
+        report['features'] = first.features
     report.update(card=summary)
     return patch, report
 
@@ -841,7 +861,7 @@ def is_fat_filesystem(path):
     return volume_filesystem(path) in FAT_FILESYSTEMS
 
 
-def needs_fat32_pat(folder, fat32_compat=None):
+def needs_fat32_pat(folder, fat32_compat=None, profile=None):
     """Whether Z30/WL.PAT should be written alongside Z30/WL.PATCH in FOLDER.
 
     On FAT32 volumes, Windows may assign a hash-based 8.3 short name (e.g. WL2E3A~1.PAT)
@@ -850,7 +870,8 @@ def needs_fat32_pat(folder, fat32_compat=None):
     """
     if fat32_compat is not None:
         return bool(fat32_compat)
-    return is_fat_filesystem(folder) or (Path(folder) / PAT_PATH).is_file()
+    kp = kit_paths(profile or card_profile(folder))
+    return is_fat_filesystem(folder) or (Path(folder) / kp.PAT_PATH).is_file()
 
 
 def _log_fields(line):
@@ -912,7 +933,26 @@ def loader_info_payload(resident, build_tag=None):
     )
 
 
-def inspect_lut_slots(card_root):
+def card_profile(root, expected_resident=None):
+    """Use explicit resident metadata first, defaulting mixed/empty cards to Z30."""
+    from .platform import profile as camera_profile
+    key = (getattr(expected_resident, 'capabilities', None) or {}).get('profile')
+    if key:
+        return camera_profile.get(key)
+
+    def present(paths):
+        return ((root / paths.PATCH_PATH.parent).is_dir() or (root / paths.RESIDENT_NAME).is_file()
+                or (root / paths.REPORT_NAME).is_file())
+
+    root = Path(root)
+    if not present(kit_paths()):
+        z50 = camera_profile.get('z50')
+        if present(kit_paths(z50)):
+            return z50
+    return None  # legacy Z30 paths
+
+
+def inspect_lut_slots(card_root, profile=None):
     """Return status of Z30/LUT/LUT01..16.YF4 (falling back to legacy LUT1..9.YF4) on CARD_ROOT."""
     from .host.photo_lut import (
         DLTP_FILE_BYTES,
@@ -929,14 +969,17 @@ def inspect_lut_slots(card_root):
         slot_filename,
     )
     root = Path(card_root)
+    profile = profile or card_profile(root)
+    lut_dir = kit_paths(profile).LUT_DIR
+    z50 = profile is not None and profile.key == 'z50-c2.60'
     slots = []
-    for idx in range(1, LUT_SLOTS + 1):
-        rel = LUT_DIR / slot_filename(idx)
+    for idx in range(1, (1 if z50 else LUT_SLOTS) + 1):
+        rel = lut_dir / slot_filename(idx)
         path = root / rel
-        if not path.is_file():
+        if not z50 and not path.is_file():
             legacy = legacy_slot_filename(idx)
-            if legacy and (root / LUT_DIR / legacy).is_file():
-                rel = LUT_DIR / legacy
+            if legacy and (root / lut_dir / legacy).is_file():
+                rel = lut_dir / legacy
                 path = root / rel
         info = dict(slot=idx, rel=rel.as_posix(), exists=False, bytes=0, title='', isp_only=False)
         if path.is_file():
@@ -959,6 +1002,13 @@ def inspect_lut_slots(card_root):
                     # files need converting (tools/make_yf4.py takes them as input).
                     info['valid'] = (size in (DLTP_FILE_BYTES, DLTP_RGB65_FILE_BYTES)
                                      and struct.unpack_from('<I', hdr, 4)[0] == DLTP_VERSION) or is_direct
+                    if z50:
+                        from .host.photo_lut import DLTC_BLOCK_BYTES, DLTP_PAYLOAD_BYTES, valid_z50_block
+                        offset, count = struct.unpack_from('<II', hdr, 8)
+                        with path.open('rb') as f:
+                            f.seek(offset)
+                            info['valid'] = (info['valid'] and count == DLTP_PAYLOAD_BYTES
+                                             and offset + count == size and valid_z50_block(f.read(DLTC_BLOCK_BYTES)))
                 else:
                     info['valid'] = False
             except OSError:
@@ -1024,7 +1074,7 @@ def inspect_np3_slots(card_root):
     return slots
 
 
-def inspect_card_loader(card_root, expected_resident=None, include_luts=True):
+def inspect_card_loader(card_root, expected_resident=None, include_luts=True, profile=None):
     """Inspect a card/folder for loader version info, WL.PATCH, WL.CFG and LUT slots.
 
     Checks Z30/WL.LOG (written by the camera itself), Z30/WL-LOADER.JSON (written by
@@ -1033,6 +1083,9 @@ def inspect_card_loader(card_root, expected_resident=None, include_luts=True):
     """
     from .host.config import CFG_REL_PATH
     root = Path(card_root)
+    if profile is None:
+        profile = card_profile(root, expected_resident)
+    kp = kit_paths(profile)
     card_version = None
     card_version_code = None
     card_format = None
@@ -1040,7 +1093,7 @@ def inspect_card_loader(card_root, expected_resident=None, include_luts=True):
     source = 'none'
     last_load_status = None
 
-    log_file = root / LOG_PATH
+    log_file = root / kp.LOG_PATH
     legacy_log = False
     if log_file.is_file():
         try:
@@ -1060,7 +1113,7 @@ def inspect_card_loader(card_root, expected_resident=None, include_luts=True):
             if 'loader_version' not in parsed and 'resident_id' not in parsed:
                 legacy_log = True
 
-    info_file = root / LOADER_INFO_PATH
+    info_file = root / kp.LOADER_INFO_PATH
     if card_resident_id is None and info_file.is_file():
         try:
             data = json.loads(info_file.read_text(encoding='utf-8'))
@@ -1076,7 +1129,7 @@ def inspect_card_loader(card_root, expected_resident=None, include_luts=True):
         except (OSError, ValueError, TypeError):
             pass
 
-    meta_file = root / REPORT_NAME
+    meta_file = root / kp.REPORT_NAME
     if card_resident_id is None and meta_file.is_file():
         try:
             data = json.loads(meta_file.read_text(encoding='utf-8'))
@@ -1119,10 +1172,10 @@ def inspect_card_loader(card_root, expected_resident=None, include_luts=True):
         else:
             status = 'unknown'
 
-    patch_file = root / PATCH_PATH
-    pat_file = root / PAT_PATH
-    cfg_file = root / CFG_REL_PATH
-    eg_file = root / RESIDENT_NAME
+    patch_file = root / kp.PATCH_PATH
+    pat_file = root / kp.PAT_PATH
+    cfg_file = root / kp.PATCH_PATH.parent / CFG_REL_PATH.name
+    eg_file = root / kp.RESIDENT_NAME
     filesystem = volume_filesystem(root)
     is_fat32 = filesystem in FAT_FILESYSTEMS
     has_patch_file = patch_file.is_file()
@@ -1156,7 +1209,7 @@ def inspect_card_loader(card_root, expected_resident=None, include_luts=True):
         is_fat32=is_fat32,
         fat32_pat_sync=fat32_pat_sync,
         has_cfg=cfg_file.is_file(),
-        lut_slots=inspect_lut_slots(root) if include_luts else [],
+        lut_slots=inspect_lut_slots(root, profile) if include_luts else [],
     )
 
 
@@ -1202,14 +1255,29 @@ def default_build_tag():
     return f'{datetime.date.today():%m-%d} {version or "app"}'
 
 
+def patch_paths(path, fat32_compat=None):
+    """Keep an existing short alias synchronized, including on staging volumes."""
+    path = Path(path)
+    short = path.with_name('WL.PAT')
+    if path.name.upper() != 'WL.PATCH':
+        return [path]
+    enabled = (is_fat_filesystem(path.parent) or short.is_file()) if fat32_compat is None else fat32_compat
+    return [path, short] if enabled else [path]
+
+
+def write_patch_files(paths, blob, overwrite=False):
+    for path in paths:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open('wb' if overwrite else 'xb') as f:
+            f.write(blob)
+
+
 def kit_outputs(folder, patch_only=False, loader_only=False, mods=(), fat32_compat=None, profile=None):
     """Files a kit writes. MODS: ModFile list (mod_set) whose MODS files come with WL.PATCH."""
     folder = Path(folder)
     kp = kit_paths(profile)
-    resident = [folder / kp.RESIDENT_NAME, folder / kp.REPORT_NAME]
-    patch = [folder / kp.PATCH_PATH]
-    if not loader_only and (fat32_compat if fat32_compat is not None else (is_fat_filesystem(folder) or (folder / kp.PAT_PATH).is_file())):
-        patch.append(folder / kp.PAT_PATH)
+    resident = [folder / kp.RESIDENT_NAME, folder / kp.REPORT_NAME, folder / kp.LOADER_INFO_PATH]
+    patch = [] if loader_only else patch_paths(folder / kp.PATCH_PATH, fat32_compat)
     if mods and not loader_only:
         from . import mod_set
         patch += [folder / path for path in mod_set.files(mods)]
@@ -1218,7 +1286,8 @@ def kit_outputs(folder, patch_only=False, loader_only=False, mods=(), fat32_comp
 
 def write_kit(source_path, presets, folder, patch_only=False, menu_tab=False, build_tag=None,
               ready_banner=True, banner_debug=False, loader_only=False, rebuild_resident=False,
-              ptp_xfer=False, overwrite=False, core_api=False, mods=(), fat32_compat=None, profile=None):
+              ptp_xfer=False, overwrite=False, core_api=False, mods=(), fat32_compat=None, profile=None,
+              safe_probe=False):
     """Write FOLDER/EG209020.BIN + .json + Z30/WL-LOADER.JSON (resident loader EG) and FOLDER/Z30/WL.PATCH.
 
     With patch_only only WL.PATCH is written, built for the resident EG already in
@@ -1240,6 +1309,8 @@ def write_kit(source_path, presets, folder, patch_only=False, menu_tab=False, bu
     from .container import extract_any_eg
     from .platform import profile as camera_profile
     folder = Path(folder)
+    if safe_probe and (not loader_only or overwrite):
+        raise ValueError('Safe probe requires loader_only and a fresh destination')
     if patch_only and loader_only:
         raise ValueError('patch_only and loader_only exclude each other')
     raw_container = Path(source_path).read_bytes()
@@ -1249,15 +1320,20 @@ def write_kit(source_path, presets, folder, patch_only=False, menu_tab=False, bu
     eg, meta, patch_path = folder / kp.RESIDENT_NAME, folder / kp.REPORT_NAME, folder / kp.PATCH_PATH
     pat_path = folder / kp.PAT_PATH
     loader_info_path = folder / kp.LOADER_INFO_PATH
-    write_pat = (False if loader_only
-                 else (bool(fat32_compat) if fat32_compat is not None
-                       else (is_fat_filesystem(folder) or pat_path.is_file())))
+    write_pat = (not loader_only or safe_probe) and needs_fat32_pat(folder, fat32_compat, profile)
     mods = [] if loader_only else [m if isinstance(m, mod_set.ModFile) else mod_set.load(m) for m in mods]
     core_api = bool(core_api or mods)
     if not overwrite:
         existing = [str(path) for path in kit_outputs(folder, patch_only, loader_only, mods,
                                                       fat32_compat=write_pat, profile=profile)
                     if path.exists()]
+        if safe_probe:
+            skip = patch_path.with_name('WL.SKIP')
+            if profile.key == 'z50-c2.60' and skip.parent.is_dir():
+                existing.extend(str(item) for item in skip.parent.iterdir()
+                                if item.name.upper() == 'WL.RUN')
+            existing.extend(str(p) for p in (skip, patch_path, pat_path, patch_path.with_name('WL~1.PAT'))
+                            if p.exists())
         if existing:
             raise ValueError(f'Refusing to overwrite: {", ".join(existing)}')
     problems = profile.verify(stock)
@@ -1289,12 +1365,22 @@ def write_kit(source_path, presets, folder, patch_only=False, menu_tab=False, bu
         blob = pack(patch)
         if mods:
             mod_set.check(mods, card_report['features'].get('core_api'), patch.edits)
-    restore = _restore_check(stock, resident, None if loader_only else patch, mods,
+    if safe_probe:
+        from .assembly import assemble
+        tail = assemble('movs r0, #1; bx lr;', LINK_BASE, 4)
+        patch = CardPatch(resident.identity, tail, [], edits=[], init=[0])
+        blob = pack(patch)
+    restore = _restore_check(stock, resident, patch if blob is not None else None, mods,
                              resident_from == 'built', profile=profile)
     folder.mkdir(parents=True, exist_ok=True)
     written = []
     text_mode = 'w' if overwrite else 'x'
     bin_mode = 'wb' if overwrite else 'xb'
+    if safe_probe:
+        skip.parent.mkdir(parents=True, exist_ok=True)
+        with skip.open('xb') as f:
+            f.write(b'safe-mode\n')
+        written.append(skip)
     if not patch_only:
         report = resident.report
         report['container_sha256'] = profile.container_sha256
@@ -1309,18 +1395,13 @@ def write_kit(source_path, presets, folder, patch_only=False, menu_tab=False, bu
         with eg.open(bin_mode) as f:
             f.write(resident.image)
         loader_info_path.parent.mkdir(parents=True, exist_ok=True)
-        loader_info_path.write_text(json.dumps(loader_info_payload(resident, tag), indent=2, ensure_ascii=False) + '\n',
-                                    encoding='utf-8', newline='\n')
+        with loader_info_path.open(text_mode, encoding='utf-8', newline='\n') as f:
+            f.write(json.dumps(loader_info_payload(resident, tag), indent=2, ensure_ascii=False) + '\n')
         written += [eg, meta, loader_info_path]
     if blob is not None:
-        patch_path.parent.mkdir(parents=True, exist_ok=True)
-        with patch_path.open(bin_mode) as f:
-            f.write(blob)
-        written.append(patch_path)
-        if write_pat:
-            with pat_path.open(bin_mode) as f:
-                f.write(blob)
-            written.append(pat_path)
+        outputs = patch_paths(patch_path, write_pat)
+        write_patch_files(outputs, blob, overwrite)
+        written.extend(outputs)
         for relative, data in (mod_set.files(mods) if mods else {}).items():
             path = folder / relative
             path.parent.mkdir(parents=True, exist_ok=True)

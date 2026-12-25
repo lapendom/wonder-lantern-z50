@@ -28,14 +28,17 @@ SUFFIX = f'+WL{card_loader.VERSION}'.encode('ascii')
 SIZES = dict(orig=24, hook=128)
 
 
-def add(plan):
+def add(plan, *, suffix=None):
     anchor = plan.profile.anchor('fw_ver_value')
     site, expected = anchor.address, anchor.stock
     resume = site + len(expected)
     fw_ver = plan.profile.firmware.split()[-1]
+    tag = SUFFIX if suffix is None else (suffix.encode('ascii') if isinstance(suffix, str) else bytes(suffix))
+    if not tag or len(tag) > 12:
+        raise ValueError(f'Unexpected firmware banner suffix length: {len(tag)}')
     if plan.image.read(site, len(expected)) != expected:
         raise ValueError('Unexpected stock bytes at the firmware version value setter')
-    suffix_addr = plan.alloc(SUFFIX + b'\0')
+    suffix_addr = plan.alloc(tag + b'\0')
     f = {name: plan.alloc(bytes(size)) for name, size in SIZES.items()}
     # Stock prologue trampoline; preserves Z flag from movs r5, r1 for resume beq.
     plan.put(f['orig'], assemble(f'''
@@ -58,8 +61,8 @@ def add(plan):
     plan.edit(site, jump(site, f['hook'], len(expected)), 'firmware version suffix', expected=expected)
     plan.features['firmware_banner'] = dict(
         site=hex(site),
-        suffix=SUFFIX.decode('ascii'),
-        display=f'{fw_ver}{SUFFIX.decode("ascii")}',
+        suffix=tag.decode('ascii'),
+        display=f'{fw_ver}{tag.decode("ascii")}',
         functions={k: hex(v) for k, v in f.items()},
     )
     return f
