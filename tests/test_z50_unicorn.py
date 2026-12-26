@@ -45,5 +45,11 @@ class Z50Regression(unittest.TestCase):
     def test_lut_end_to_end(self):
         self.scenario('p4_verify_e2e.py')
 
+    def test_direct_isp(self):
+        self.scenario('p4_verify_direct_isp.py')
+
+    def test_lut_menu(self):
+        self.scenario('p4_verify_lut_menu.py')
+
     def test_starlight(self):
         self.scenario('p5_verify_starlight.py')

@@ -30,6 +30,7 @@ import struct
 
 from ...assembly import assemble, constant as c, invoke as n, jump
 from ..card import loader as card_loader
+from . import lut_menu
 from ...host.photo_lut import (
     DLTC_BATCH_PLANES,
     DLTC_BLOCK_BYTES,
@@ -37,8 +38,23 @@ from ...host.photo_lut import (
     DLTC_PLANE_STRIDE,
     DLTP_PAYLOAD_BYTES,
     DLTP_VERSION,
+    HSL_FLAG_VALID,
+    HSL_MAGIC,
+    MIPU_BLOCK_BYTES,
+    MIPU_BLOCK_OFFSET,
+    MIPU_EXT_TOTAL_BYTES,
+    MIPU_FLAG_BW,
+    MIPU_FLAG_DIRECT_ISP,
+    MIPU_FLAG_RGB65,
+    MIPU_FLAG_VALID,
+    MIPU_MAGIC,
+    MIPU_TOTAL_BYTES,
     Q16_BASE_OFFSET,
     Q16_K,
+    RGB65_BLOCK_BYTES,
+    RGB65_EXT_BYTES,
+    RGB65_FLAG_VALID,
+    RGB65_MAGIC,
     YF4_HEADER_BYTES,
     YF4_MAGIC, Z50_BLOCK_TAG, Z50_CHECK_OFFSET,
 )
@@ -66,6 +82,34 @@ POOL_DRAM_HI = 0xBF300000
 # Return address inside pool_teardown (0x100E4F1E) after `bl 0x100E4EE2` at 0x100E4F40:
 # pool_teardown holds pool mutex 0x10172F44 here, so pool_empty_gate must never call POOL_FREE.
 POOL_TEARDOWN_EMPTY_RET = 0x100E4F40 + 5
+
+# Verified Z50 C 2.60 EXPEED 6 MIPU hardware pipeline (Z_50_0260.bin)
+MIPU_APPLY = 0x100E19F2
+MIPU_APPLY_EXPECTED = bytes.fromhex('2de9f0410d4604464ff00007')
+MIPU_APPLY_RESUME = MIPU_APPLY + len(MIPU_APPLY_EXPECTED)
+MIPU_WRITE_CMAT = 0x10112960    # (mipu_handle, int16[10] cmat)
+MIPU_WRITE_TONE = 0x10112A10    # (mipu_handle, bank, ch, uint16[206] tone)
+MIPU_WRITE_RGB65 = 0x10112BFE   # (mipu_handle, bank, ch, uint16[66] rgb65/129)
+MIPU_WRITE_HSL = 0x10112D70     # (mipu_handle, slot_0_21, int16[32] hsl_row)
+MIPU_WRITE_Y2C = 0x10112EBE     # (mipu_handle, bank, kind=1, uint16[258] y2c)
+MIPU_Y2C_MAX = 16383
+PREVIEW_CHROMA_TRIM_Q10 = 870   # 0.85 (legacy 512 B MP01 LV preview only)
+MIPU_BUF_BYTES = ((MIPU_EXT_TOTAL_BYTES + 63) // 64) * 64  # 896 B (64-byte aligned)
+
+# Verified Z50 C 2.60 MIPU_APPLY return sites (site + 5)
+MIPU_STILL_RETURN_SITES = (
+    0x100E2095,  # MIPU1 Still Capture init (0x42180801)
+    0x100E21B3,  # MIPU0 Dual-Pipe Still Capture init (0x42180801, [r5+0xcc] != 0)
+    0x100E21C9,  # MIPU1 Dual-Pipe Still Capture init (0x42180801, [r5+0xcc] != 0)
+    0x100E21DB,  # MIPU0 Single-Pipe Still Capture init (0x42180801, [r5+0xcc] == 0)
+)
+MIPU_LV_RETURN_SITES = (
+    0x100E20E9,  # MIPU1 LiveView/Video init (0x42180802)
+    0x100E2223,  # MIPU0 LiveView/Video init (0x42180802)
+    0x100E2233,  # MIPU1 LiveView/Video init (0x42180802)
+    0x100E25FF,  # MIPU0 LiveView/Video per-frame refresh
+    0x100E2613,  # MIPU1 LiveView/Video per-frame refresh
+)
 
 # Low-level FS & RTOS primitives (matching Z30's burst-safe path; bypasses 48 B Nikon file_obj)
 FS_OPEN = 0x10292454             # (path, 0, 0x20) -> fd (>= 0 on success)
@@ -112,7 +156,13 @@ PREV_C_DONE_OFFSET = 0x28        # [out, #0x28] set to 1 at 0x100B9C6C
 #   pool 0x10 @ 0xD4E00000 is Non-Cacheable DMA; pool 0x2C @ 0x80000000 is Strongly-Ordered.
 POOL_CANDIDATES = (0x00,)
 
+MAX_LUT_SLOTS = 16
+SLOT_NAME_STRIDE = 32
+LUT_NAME_OFFSET = 48
 LUT_PATH = b'A:\\Z50\\LUT\\LUT01.YF4\0'
+CFG_PATH = b'A:\\Z50\\LUT\\SLOT.CFG\0'
+CFG_MAGIC = 0x53544C5A                       # 'ZLTS'
+CFG_BYTES = 64
 DIAG_PATH = b'A:\\Z50\\LUTDIAG.BIN\0'
 DIAG_MAGIC = 0x47444C5A                      # 'ZLDG'
 DIAG_VERSION = 2
@@ -171,6 +221,10 @@ ST_BUSY = 24         # atomic re-entrancy guard (ldrex/strex)
 ST_SIZE = 28         # last (width | (height << 16))
 ST_SITE = 32         # last caller return address (lr)
 ST_FMT = 36          # last format (1=NV16, 2=NV12)
+ST_MIPU_MODE = 40    # 0 = none, 1 = DLTP v5 + LV preview, 2 = 1 KiB Direct-ISP
+ST_MIPU_STILL_HITS = 44  # Still Capture MIPU overlays applied
+ST_MIPU_LV_HITS = 48     # Live View MIPU overlays applied
+ST_SLOT = 52         # active slot: 0 = OFF, 1..16 = LUT01..LUT16
 ST_BYTES = 64
 
 # Result codes
@@ -197,7 +251,15 @@ SIZES = dict(
     apply_nv12=1024,
     par_for=768,
     strip_fn=192,
-    jpeg_gate=1792,
+    set_slot_path=64,
+    load_mipu_current=512,
+    apply_slot=256,
+    save_slot=320,
+    select_slot=64,
+    boot_load_mipu=640,
+    mipu_gate=384,
+    mipu_overlay=2560,
+    jpeg_gate=1920,
     pool_empty_gate=320,
     pool_teardown_gate=288,
 )
@@ -324,8 +386,9 @@ def _apply_nv12_src():
 
 
 def _sources(f, st, path_addr, hdr_buf, blk_buf, prev_row, cand_tbl, p, par_job,
-             *, diag_buf=None, diag_path=None):
+             mipu_buf, slot_names, cfg_path, cfg_buf, *, diag_buf=None, diag_path=None):
     diag = diag_buf is not None
+    a = card_loader.addresses(p)
     gw = p.anchor('jpeg_encode')
     teardown = p.anchor('pool_teardown')
     cache_clean = p.natives['cache_clean']
@@ -874,11 +937,399 @@ def _sources(f, st, path_addr, hdr_buf, blk_buf, prev_row, cand_tbl, p, par_job,
         add sp,#32; pop {r4-r6,pc};
     '''
 
+    # Stage 3 + Multi-Slot: set_slot_path, load_mipu_current, apply_slot, save_slot, select_slot, boot_load_mipu
+    # set_slot_path(r0 = slot 1..16): updates digits [14..15] of A:\Z50\LUT\LUTxx.YF4 in place.
+    code['set_slot_path'] = f'''
+        cmp r0,#1; it lo; movlo r0,#1;
+        cmp r0,#{MAX_LUT_SLOTS}; it hi; movhi r0,#{MAX_LUT_SLOTS};
+        movs r1,#0; cmp r0,#10; blo ssp_put;
+        movs r1,#1; subs r0,#10;
+    ssp_put:
+        adds r1,#48; adds r0,#48;
+        {c('r2', path_addr)}
+        strb r1,[r2,#14]; strb r0,[r2,#15];
+        bx lr;
+    '''
+
+    # load_mipu_current() -> ST_MIPU_MODE (0=none, 1=DLTP v5+LV preview, 2=1 KiB Direct-ISP).
+    # Reads the 512 B (and optional 440 B RG01+YS01) header from path_addr into mipu_buf.
+    code['load_mipu_current'] = f'''
+        push {{r4-r9,lr}}; sub sp,#4;
+        {c('r4', st)} {c('r6', mipu_buf)}
+        movs r9,#0;
+        movs r0,#0; str r0,[r6,#0]; str r0,[r6,#{MIPU_TOTAL_BYTES}]; str r0,[r4,#{ST_MIPU_MODE}]; dmb sy;
+        {c('r0', path_addr)} movs r1,#0; movs r2,#{FS_OPEN_FLAGS}; {n(FS_OPEN)}
+        mov r8,r0; cmp r8,#0; blt lm_ret;
+        mov r0,r8; {c('r1', hdr_buf)} movw r2,#{YF4_HEADER_BYTES}; {call('read_all')}
+        cmp r0,#1; bne lm_close;
+        {c('r5', hdr_buf)}
+        ldr r0,[r5,#0]; {c('r1', YF4_MAGIC)} cmp r0,r1; bne lm_close;
+        ldr r0,[r5,#4]; cmp r0,#1; beq lm_chk_disp;
+        cmp r0,#{DLTP_VERSION}; bne lm_close;
+        ldr r0,[r5,#12]; {c('r1', DLTP_PAYLOAD_BYTES)} cmp r0,r1; bne lm_close;
+        ldr r0,[r5,#{MIPU_BLOCK_OFFSET}]; {c('r1', MIPU_MAGIC)} cmp r0,r1; bne lm_close;
+        movs r9,#1; b lm_copy;
+    lm_chk_disp:
+        ldr r0,[r5,#12]; cmp r0,#0; bne lm_close;
+        ldr r0,[r5,#{MIPU_BLOCK_OFFSET}]; {c('r1', MIPU_MAGIC)} cmp r0,r1; bne lm_close;
+        ldr r0,[r5,#{MIPU_BLOCK_OFFSET + 4}]; tst r0,#{MIPU_FLAG_DIRECT_ISP}; beq lm_close;
+        movs r9,#2;
+    lm_copy:
+        add r0,r5,#{MIPU_BLOCK_OFFSET + 4}; adds r1,r6,#4; movs r2,#{(MIPU_TOTAL_BYTES - 4) // 4};
+    lm_cp1:
+        ldr r3,[r0],#4; str r3,[r1],#4; subs r2,#1; bne lm_cp1;
+        cmp r9,#1; bne lm_chk_rg;
+        ldr r0,[r6,#4]; bic r0,r0,#{MIPU_FLAG_DIRECT_ISP}; str r0,[r6,#4];
+    lm_chk_rg:
+        ldr r0,[r6,#4]; tst r0,#{MIPU_FLAG_RGB65}; beq lm_pub;
+        mov r0,r8; mov r1,r5; movw r2,#{RGB65_EXT_BYTES}; {call('read_all')}
+        cmp r0,#1; bne lm_pub;
+        ldr r0,[r5,#0]; {c('r1', RGB65_MAGIC)} cmp r0,r1; bne lm_pub;
+        mov r0,r5; add r1,r6,#{MIPU_TOTAL_BYTES}; movs r2,#{RGB65_EXT_BYTES // 4};
+    lm_cp2:
+        ldr r3,[r0],#4; str r3,[r1],#4; subs r2,#1; bne lm_cp2;
+    lm_pub:
+        dmb sy; {c('r0', MIPU_MAGIC)} str r0,[r6,#0]; str r9,[r4,#{ST_MIPU_MODE}]; dmb sy;
+    lm_close:
+        mov r0,r8; {n(FS_CLOSE)}
+    lm_ret:
+        mov r0,r9; add sp,#4; pop {{r4-r9,pc}};
+    '''
+
+    # apply_slot(r0 = slot 0..16): switches active slot, releases any stale 64 MiB table, reloads MIPU.
+    code['apply_slot'] = f'''
+        push {{r4-r6,lr}};
+        cmp r0,#{MAX_LUT_SLOTS}; it hi; movhi r0,#0;
+        mov r5,r0;
+        {c('r4', st)}
+        str r5,[r4,#{ST_SLOT}]; dmb sy;
+        ldr r0,[r4,#{ST_WRAPPER}]; cmp r0,#0; beq as_no_rel;
+        ldr r0,[r4,#{ST_POOL_IDX}]; {call('claim_release')}
+        cmp r0,#0; beq as_no_rel;
+        mvn r0,#0; {call('release')}
+        movs r0,#0; dmb sy; str r0,[r4,#{ST_BUSY}];
+    as_no_rel:
+        cmp r5,#0; bne as_load;
+        {c('r6', mipu_buf)}
+        movs r0,#0; str r0,[r6,#0]; str r0,[r6,#{MIPU_TOTAL_BYTES}];
+        str r0,[r4,#{ST_MIPU_MODE}]; dmb sy;
+        movs r0,#0; pop {{r4-r6,pc}};
+    as_load:
+        mov r0,r5; {call('set_slot_path')}
+        {call('load_mipu_current')}
+        pop {{r4-r6,pc}};
+    '''
+
+    # save_slot(r0 = slot 0..16): persists active slot to A:\Z50\LUT\SLOT.CFG (64 B).
+    code['save_slot'] = f'''
+        push {{r4-r6,lr}}; sub sp,#64;
+        {c('r5', cfg_buf)}
+        {c('r1', CFG_MAGIC)} str r1,[r5,#0];
+        movs r1,#1; str r1,[r5,#4];
+        str r0,[r5,#8];
+        movs r1,#0; str r1,[r5,#12];
+        mov r0,r5; movs r1,#{CFG_BYTES}; {n(cache_clean)}
+        mov r0,sp; movs r1,#48; {n(a.MEMSET)}
+        mvn r0,#0; str r0,[sp,#8];
+        mov r0,sp; {c('r1', cfg_path)} {n(a.SET_PATH)}
+        mov r0,sp; {c('r1', a.CREATE)} movs r2,#0; {n(a.OPEN)}
+        {c('r1', a.SUCCESS)} cmp r0,r1; bne ss_open_fail;
+        movs r0,#0; str r0,[sp,#48];
+        ldr r0,[sp,#8]; mov r1,r5; movs r2,#{CFG_BYTES}; add r3,sp,#48; {n(a.FD_WRITE)}
+        mov r0,sp; {n(a.CLOSE)}
+        b ss_out;
+    ss_open_fail:
+        ldr r0,[sp,#8]; cmp r0,#0; blt ss_out;
+        {n(a.FD_CLOSE)}
+    ss_out:
+        add sp,#64; pop {{r4-r6,pc}};
+    '''
+
+    # select_slot(r0 = slot 0..16): menu callback — applies slot immediately and saves SLOT.CFG.
+    code['select_slot'] = f'''
+        push {{r4,lr}};
+        {call('apply_slot')}
+        {c('r4', st)} ldr r0,[r4,#{ST_SLOT}];
+        {call('save_slot')}
+        pop {{r4,pc}};
+    '''
+
+    # boot_load_mipu() -> always returns 1 (registered via plan.on_load).
+    # Scans LUT01..16.YF4 headers (offset 48) into slot_names, restores SLOT.CFG (default 1), and applies it.
+    code['boot_load_mipu'] = f'''
+        push {{r4-r9,lr}}; sub sp,#4;
+        movs r7,#1;
+    bm_scan:
+        cmp r7,#{MAX_LUT_SLOTS}; bhi bm_cfg;
+        mov r0,r7; {call('set_slot_path')}
+        {c('r0', path_addr)} movs r1,#0; movs r2,#{FS_OPEN_FLAGS}; {n(FS_OPEN)}
+        mov r8,r0; cmp r8,#0; blt bm_scan_next;
+        mov r0,r8; {c('r1', hdr_buf)} movw r2,#{YF4_HEADER_BYTES}; {call('read_all')}
+        mov r6,r0;
+        mov r0,r8; {n(FS_CLOSE)}
+        cmp r6,#1; bne bm_scan_next;
+        {c('r5', hdr_buf)}
+        ldr r0,[r5,#0]; {c('r1', YF4_MAGIC)} cmp r0,r1; bne bm_scan_next;
+        ldrb r0,[r5,#{LUT_NAME_OFFSET}]; cmp r0,#0; beq bm_scan_next;
+        {c('r4', slot_names)} add r4,r4,r7,lsl #5;
+        {c('r2', path_addr)}
+        ldrb r0,[r2,#14]; strb r0,[r4,#0];
+        ldrb r0,[r2,#15]; strb r0,[r4,#1];
+        movs r0,#32; strb r0,[r4,#2];
+        adds r4,#3; add r5,r5,#{LUT_NAME_OFFSET}; movs r6,#28;
+    bm_cpname:
+        ldrb r0,[r5],#1; cmp r0,#0; beq bm_cpend;
+        strb r0,[r4],#1; subs r6,#1; bne bm_cpname;
+    bm_cpend:
+        movs r0,#0; strb r0,[r4];
+    bm_scan_next:
+        adds r7,#1; b bm_scan;
+    bm_cfg:
+        movs r9,#1;
+        {c('r0', cfg_path)} movs r1,#0; movs r2,#{FS_OPEN_FLAGS}; {n(FS_OPEN)}
+        mov r8,r0; cmp r8,#0; blt bm_apply;
+        mov r0,r8; {c('r1', cfg_buf)} movs r2,#{CFG_BYTES}; {call('read_all')}
+        mov r6,r0;
+        mov r0,r8; {n(FS_CLOSE)}
+        cmp r6,#1; bne bm_apply;
+        {c('r5', cfg_buf)}
+        ldr r0,[r5,#0]; {c('r1', CFG_MAGIC)} cmp r0,r1; bne bm_apply;
+        ldr r0,[r5,#8]; cmp r0,#{MAX_LUT_SLOTS}; bhi bm_apply;
+        mov r9,r0;
+    bm_apply:
+        mov r0,r9; {call('apply_slot')}
+        movs r0,#1; add sp,#4; pop {{r4-r9,pc}};
+    '''
+
+    # mipu_gate(r0=mipu_handle, r1=param_struct, r2, r3) hooked at MIPU_APPLY (0x100E19F2).
+    still_checks = ''.join(f'{c("r12", site)} cmp lr,r12; beq mg_still_chk;' for site in MIPU_STILL_RETURN_SITES)
+    lv_checks = ''.join(f'{c("r12", site)} cmp lr,r12; beq mg_lv_chk;' for site in MIPU_LV_RETURN_SITES)
+    code['mipu_gate'] = f'''
+        {still_checks}
+        {lv_checks}
+    mg_stock:
+        push.w {{r4-r8,lr}}; mov r5,r1; mov r4,r0; mov.w r7,#0;
+        .balign 4; ldr.w pc,[pc,#0]; .word {MIPU_APPLY_RESUME | 1};
+    mg_still_chk:
+        push {{r0,r1}};
+        {c('r0', mipu_buf)} ldr r1,[r0,#0]; {c('r12', MIPU_MAGIC)} cmp r1,r12; bne mg_no;
+        ldr r1,[r0,#4]; tst r1,#{MIPU_FLAG_VALID}; beq mg_no;
+        tst r1,#{MIPU_FLAG_DIRECT_ISP}; beq mg_no;
+        pop {{r0,r1}};
+        push {{r4-r6,lr}}; mov r4,r0; mov r5,r1;
+        bl mg_stock;
+        mov r6,r0; cmp r6,#0; bne mg_ret;
+        ldrb r0,[r4,#4]; cmp r0,#1; bne mg_still_go;
+        ldr r0,[r5,#0xcc]; cmp r0,#0; bne mg_ret;
+    mg_still_go:
+        {c('r0', st)} ldr r1,[r0,#{ST_MIPU_STILL_HITS}]; adds r1,#1; str r1,[r0,#{ST_MIPU_STILL_HITS}];
+        mov r0,r4; mov r1,r5; {c('r2', mipu_buf)} {call('mipu_overlay')}
+        b mg_ret;
+    mg_lv_chk:
+        push {{r0,r1}};
+        {c('r0', mipu_buf)} ldr r1,[r0,#0]; {c('r12', MIPU_MAGIC)} cmp r1,r12; bne mg_no;
+        ldr r1,[r0,#4]; tst r1,#{MIPU_FLAG_VALID}; beq mg_no;
+        pop {{r0,r1}};
+        push {{r4-r6,lr}}; mov r4,r0; mov r5,r1;
+        bl mg_stock;
+        mov r6,r0; cmp r6,#0; bne mg_ret;
+        ldrb r0,[r4,#4]; cmp r0,#1; bne mg_lv_go;
+        ldr r0,[r5,#0xcc]; cmp r0,#0; bne mg_ret;
+    mg_lv_go:
+        {c('r0', st)} ldr r1,[r0,#{ST_MIPU_LV_HITS}]; adds r1,#1; str r1,[r0,#{ST_MIPU_LV_HITS}];
+        mov r0,r4; mov r1,r5; {c('r2', mipu_buf)} {call('mipu_overlay')}
+    mg_ret:
+        mov r0,r6; pop {{r4-r6,pc}};
+    mg_no:
+        pop {{r0,r1}}; b mg_stock;
+    '''
+
+    # mipu_overlay(r0=mipu_handle, r1=param_struct, r2=mipu_buf):
+    # Composes CMAT + RGB65 (or 17-pt TONE fallback) + Y2C + 32-sector HS01 at 100% strength
+    # onto the stock tables passed in param_struct and writes them via Z50's 5 leaf writers.
+    # Stack frame: push {r4-r11,lr} (36 B) + sub sp,#548 = 584 B (8-byte aligned).
+    code['mipu_overlay'] = f'''
+        push {{r4-r11,lr}}; sub sp,#548;
+        mov r4,r0; mov r5,r1; mov r6,r2;
+        ldr r0,[r6,#4]; and r0,r0,#{MIPU_FLAG_DIRECT_ISP | MIPU_FLAG_RGB65}; str r0,[sp,#532];
+        @ 1. CMAT (param+0x54): 3x3 Q10 left-multiply out = our_cmat * stock_cmat
+        ldr r7,[r5,#0x54]; cmp r7,#0; beq ov_tone;
+        add r8,r6,#8; movs r9,#0;
+    cm_row:
+        movs r10,#0;
+    cm_col:
+        add r0,r9,r9,lsl #1; lsls r0,r0,#1; add r0,r8,r0;
+        lsls r1,r10,#1; add r1,r7,r1;
+        ldrsh r2,[r0,#0]; ldrsh r3,[r1,#0]; mul r11,r2,r3;
+        ldrsh r2,[r0,#2]; ldrsh r3,[r1,#6]; mla r11,r2,r3,r11;
+        ldrsh r2,[r0,#4]; ldrsh r3,[r1,#12]; mla r11,r2,r3,r11;
+        add r11,r11,#512; asrs r11,r11,#10; ssat r11,#13,r11;
+        add r0,r9,r9,lsl #1; add r0,r0,r10;
+        strh r11,[sp,r0,lsl #1];
+        adds r10,#1; cmp r10,#3; blo cm_col;
+        adds r9,#1; cmp r9,#3; blo cm_row;
+        ldrh r0,[r7,#18]; strh r0,[sp,#18];
+        mov r0,r4; mov r1,sp; {n(MIPU_WRITE_CMAT)}
+        @ 2. TONE_LUT (param+0x5c): skipped when calibrated RGB65 is active; else 17-pt MP01
+    ov_tone:
+        ldr r0,[sp,#532]; cmp r0,#0; beq tn_use_mp01;
+        ldr r0,[r6,#4]; tst r0,#{MIPU_FLAG_RGB65}; beq tn_use_mp01;
+        ldr r0,[r6,#{MIPU_TOTAL_BYTES}]; {c('r1', RGB65_MAGIC)} cmp r0,r1; bne tn_use_mp01;
+        ldr r0,[r6,#{MIPU_TOTAL_BYTES + 4}]; tst r0,#{RGB65_FLAG_VALID}; bne ov_rgb65;
+    tn_use_mp01:
+        ldr r7,[r5,#0x5c]; cmp r7,#0; beq ov_rgb65;
+        movs r8,#0;
+    tn_slot:
+        ldr r9,[r7,r8,lsl #2]; cmp r9,#0; beq tn_next;
+        ldrh r10,[r9,#408]; cmp r10,#256; blo tn_next;
+        mvn r0,#0; udiv r0,r0,r10; adds r0,#1; str r0,[sp,#516];
+        lsrs r0,r8,#1; movs r1,#34; mul r0,r0,r1; add r0,r6,r0; adds r0,#28; str r0,[sp,#520];
+        movs r11,#0; movs r3,#0;
+    tn_i:
+        ldrh r0,[r9,r3,lsl #1];
+        ldr r12,[sp,#516]; umull r1,r2,r0,r12;
+        lsrs r1,r1,#16; orr r0,r1,r2,lsl #16;
+        ldr r12,[sp,#520];
+        cmp r0,#65536; blo tn_interp;
+        ldrh r0,[r12,#32]; b tn_scale;
+    tn_interp:
+        lsrs r1,r0,#12; ubfx r2,r0,#0,#12;
+        ldrh r0,[r12,r1,lsl #1]; adds r1,#1; ldrh r1,[r12,r1,lsl #1];
+        subs r1,r1,r0; mul r1,r1,r2; asrs r1,r1,#12; add r0,r0,r1;
+    tn_scale:
+        mul r0,r0,r10; add r0,r0,#2048; lsrs r0,r0,#12;
+        cmp r0,r11; it lo; movlo r0,r11;
+        cmp r0,r10; it hi; movhi r0,r10;
+        mov r11,r0; strh r0,[sp,r3,lsl #1];
+        adds r3,#1; cmp r3,#205; blo tn_i;
+        movs r0,#0; strh r0,[sp,#410];
+        mov r0,r4; and r1,r8,#1; lsrs r2,r8,#1; mov r3,sp; {n(MIPU_WRITE_TONE)}
+    tn_next:
+        adds r8,#1; cmp r8,#6; blo tn_slot;
+        @ 2b. RGB65 (param+0x64): 65/129-pt RGB curve (auto-detects 66/65/63-pt split tables)
+    ov_rgb65:
+        ldr r0,[sp,#532]; cmp r0,#0; beq ov_y2c;
+        ldr r0,[r6,#{MIPU_TOTAL_BYTES}]; {c('r1', RGB65_MAGIC)} cmp r0,r1; bne ov_y2c;
+        ldr r0,[r6,#{MIPU_TOTAL_BYTES + 4}]; tst r0,#{RGB65_FLAG_VALID}; beq ov_y2c;
+        ldr r7,[r5,#0x64]; cmp r7,#0; beq ov_y2c;
+        movs r8,#0;
+    rg_slot:
+        ldr r9,[r7,r8,lsl #2]; cmp r9,#0; beq rg_next;
+        ldrh r0,[r9,#130]; ldrh r1,[r9,#128];
+        cmp r0,#0; beq rg_chk65; cmp r0,r1; blo rg_chk65; movs r10,#66; b rg_cnt_ok;
+    rg_chk65:
+        cmp r1,#0; beq rg_chk63; ldrh r2,[r9,#126]; cmp r1,r2; blo rg_chk63; movs r10,#65; b rg_cnt_ok;
+    rg_chk63:
+        cmp r0,#0; bne rg_next; cmp r1,#0; bne rg_next; ldrh r2,[r9,#124]; cmp r2,#0; beq rg_next; movs r10,#63;
+    rg_cnt_ok:
+        lsrs r0,r8,#1; movs r1,#130; mul r0,r0,r1; add r0,r6,r0; add r0,r0,#{MIPU_TOTAL_BYTES + 8}; str r0,[sp,#520];
+        movs r11,#0; movs r3,#0;
+    rg_i:
+        ldrh r0,[r9,r3,lsl #1]; ldr r12,[sp,#520];
+        movw r1,#4095; cmp r0,r1; blo rg_interp;
+        ldrh r0,[r12,#128]; b rg_clamp;
+    rg_interp:
+        lsrs r1,r0,#6; and r2,r0,#63;
+        ldrh r0,[r12,r1,lsl #1]; adds r1,#1; ldrh r1,[r12,r1,lsl #1];
+        subs r1,r1,r0; mul r1,r1,r2; adds r1,#32; asrs r1,r1,#6; add r0,r0,r1;
+    rg_clamp:
+        cmp r0,r11; it lo; movlo r0,r11;
+        movw r1,#4095; cmp r0,r1; it hi; movhi r0,r1;
+        mov r11,r0; strh r0,[sp,r3,lsl #1];
+        adds r3,#1; cmp r3,r10; blo rg_i;
+        movs r0,#0;
+    rg_pad:
+        cmp r3,#66; bhs rg_wr; strh r0,[sp,r3,lsl #1]; adds r3,#1; b rg_pad;
+    rg_wr:
+        mov r0,r4; and r1,r8,#1; lsrs r2,r8,#1; mov r3,sp; {n(MIPU_WRITE_RGB65)}
+    rg_next:
+        adds r8,#1; cmp r8,#6; blo rg_slot;
+        @ 3. Y2C_GAIN (param+0x78): B&W zeroing or 5-anchor piecewise-linear gain
+    ov_y2c:
+        ldr r7,[r5,#0x78]; cmp r7,#0; beq ov_hsl;
+        movs r8,#0;
+    y2_bank:
+        adds r0,r8,#2; ldr r9,[r7,r0,lsl #2]; cmp r9,#0; beq y2_next;
+        ldr r0,[r6,#4]; tst r0,#{MIPU_FLAG_BW}; beq y2_color;
+        mov r0,sp; movs r1,#0; movs r2,#129;
+    y2_z:
+        str r1,[r0],#4; subs r2,#1; bne y2_z; b y2_write;
+    y2_color:
+        add r10,r6,#0x82; movs r3,#0;
+    y2_i:
+        cmp r3,#32; bhi y2_s1; ldrh r0,[r10,#0]; b y2_mul;
+    y2_s1:
+        cmp r3,#64; bhi y2_s2; ldrh r0,[r10,#0]; ldrh r1,[r10,#2]; subs r1,r1,r0; subs r2,r3,#32; mul r1,r1,r2; add r0,r0,r1,asr #5; b y2_mul;
+    y2_s2:
+        cmp r3,#128; bhi y2_s3; ldrh r0,[r10,#2]; ldrh r1,[r10,#4]; subs r1,r1,r0; subs r2,r3,#64; mul r1,r1,r2; add r0,r0,r1,asr #6; b y2_mul;
+    y2_s3:
+        cmp r3,#192; bhi y2_s4; ldrh r0,[r10,#4]; ldrh r1,[r10,#6]; subs r1,r1,r0; subs r2,r3,#128; mul r1,r1,r2; add r0,r0,r1,asr #6; b y2_mul;
+    y2_s4:
+        cmp r3,#224; bhi y2_s5; ldrh r0,[r10,#6]; ldrh r1,[r10,#8]; subs r1,r1,r0; subs r2,r3,#192; mul r1,r1,r2; add r0,r0,r1,asr #5; b y2_mul;
+    y2_s5:
+        ldrh r0,[r10,#8];
+    y2_mul:
+        ldr r1,[sp,#532]; cmp r1,#0; bne y2_notrim;
+        movw r1,#{PREVIEW_CHROMA_TRIM_Q10}; mul r0,r0,r1; add r0,r0,#512; lsrs r0,r0,#10;
+    y2_notrim:
+        ldrh r1,[r9,r3,lsl #1]; mul r0,r0,r1; add r0,r0,#512; lsrs r0,r0,#10;
+        movw r1,#{MIPU_Y2C_MAX}; cmp r0,r1; it hi; movhi r0,r1;
+        strh r0,[sp,r3,lsl #1]; adds r3,#1; movw r1,#257; cmp r3,r1; blo y2_i;
+        movs r0,#0; strh r0,[sp,#514];
+    y2_write:
+        mov r0,r4; mov r1,r8; movs r2,#1; mov r3,sp; {n(MIPU_WRITE_Y2C)}
+    y2_next:
+        adds r8,#1; cmp r8,#2; blo y2_bank;
+        @ 4. 32-sector per-hue HSL (param+0x68 slots 0..11)
+    ov_hsl:
+        ldr r0,[r6,#{MIPU_BLOCK_BYTES}]; {c('r1', HSL_MAGIC)} cmp r0,r1; bne ov_done;
+        ldr r0,[r6,#{MIPU_BLOCK_BYTES + 4}]; tst r0,#{HSL_FLAG_VALID}; beq ov_done;
+        ldr r7,[r5,#0x68]; cmp r7,#0; beq ov_done;
+        movs r0,#0; str r0,[sp,#520];
+    hsl_bank:
+        ldr r0,[sp,#520]; movs r1,#0;
+    hsl_chk:
+        add r2,r0,r1,lsl #1; ldr r3,[r7,r2,lsl #2]; cmp r3,#0; beq hsl_bnext;
+        add r2,sp,#400; str r3,[r2,r1,lsl #2]; adds r1,#1; cmp r1,#6; blo hsl_chk;
+        movs r8,#0; add r9,r6,#{MIPU_BLOCK_BYTES + 8};
+    hsl_k:
+        ldrsh r10,[r9,#0]; ldrsh r11,[r9,#2];
+        ldr r0,[sp,#400]; ldrsh r0,[r0,r8,lsl #1];
+        ldr r1,[sp,#408]; ldrsh r1,[r1,r8,lsl #1];
+        mul r2,r10,r0; mla r2,r11,r1,r2; add r2,r2,#128; asrs r2,r2,#8; ssat r2,#12,r2;
+        add r3,sp,#0; strh r2,[r3,r8,lsl #1];
+        mul r2,r10,r1; mls r2,r11,r0,r2; add r2,r2,#128; asrs r2,r2,#8; ssat r2,#12,r2;
+        add r3,sp,#128; strh r2,[r3,r8,lsl #1];
+        ldrsh r12,[r9,#4]; ldrsh r3,[r9,#6];
+        mul r2,r12,r0; mla r2,r3,r1,r2; add r2,r2,#128; asrs r2,r2,#8;
+        ldr r0,[sp,#416]; ldrsh r0,[r0,r8,lsl #1]; add r2,r2,r0; ssat r2,#12,r2;
+        add r3,sp,#256; strh r2,[r3,r8,lsl #1];
+        ldr r0,[sp,#404]; ldrsh r0,[r0,r8,lsl #1];
+        ldr r1,[sp,#412]; ldrsh r1,[r1,r8,lsl #1];
+        mul r2,r10,r0; mla r2,r11,r1,r2; add r2,r2,#128; asrs r2,r2,#8; ssat r2,#12,r2;
+        add r3,sp,#64; strh r2,[r3,r8,lsl #1];
+        mul r2,r10,r1; mls r2,r11,r0,r2; add r2,r2,#128; asrs r2,r2,#8; ssat r2,#12,r2;
+        add r3,sp,#192; strh r2,[r3,r8,lsl #1];
+        ldrsh r12,[r9,#4]; ldrsh r3,[r9,#6];
+        mul r2,r12,r0; mla r2,r3,r1,r2; add r2,r2,#128; asrs r2,r2,#8;
+        ldr r0,[sp,#420]; ldrsh r0,[r0,r8,lsl #1]; add r2,r2,r0; ssat r2,#12,r2;
+        add r3,sp,#320; strh r2,[r3,r8,lsl #1];
+        adds r9,#8; adds r8,#1; cmp r8,#32; blo hsl_k;
+        movs r8,#0;
+    hsl_wr:
+        ldr r1,[sp,#520]; add r1,r1,r8,lsl #1; lsls r2,r8,#6; add r2,sp,r2;
+        mov r0,r4; {n(MIPU_WRITE_HSL)}
+        adds r8,#1; cmp r8,#6; blo hsl_wr;
+    hsl_bnext:
+        ldr r0,[sp,#520]; adds r0,#1; str r0,[sp,#520]; cmp r0,#2; blo hsl_bank;
+    ov_done:
+        add sp,#548; pop {{r4-r11,pc}};
+    '''
+
     # Diagnostic helpers: probe_ttbr0 records TTBR0 + ATS1CPW(TTBR0), and dump_diag
     # flushes 640 B diag_buf to A:\Z50\LUTDIAG.BIN (only in diag=True builds).
     # Called only from JPEG task context AFTER ST_BUSY is released back to 0.
     if diag:
-        a = card_loader.addresses(p)
         code['probe_ttbr0'] = f'''
             mrc p15,#0,r1,c2,c0,#0; bic r1,r1,#0x3f00; bic r1,r1,#0x00ff;
             str r1,[r0,#{DG_TTBR0}];
@@ -987,6 +1438,13 @@ def _sources(f, st, path_addr, hdr_buf, blk_buf, prev_row, cand_tbl, p, par_job,
         {site_checks}
         b jg_out;
     jg_hit:
+        @ Slot 0 (OFF): bypass LUT completely (0 ms stock passthrough).
+        {c('r0', st)} ldr r1,[r0,#{ST_SLOT}]; cmp r1,#0; beq jg_out;
+        @ Stage 3 Direct-ISP: MIPU hardware already applied the LUT; skip CPU path (0 ms).
+        {c('r0', mipu_buf)}
+        ldr r1,[r0,#0]; {c('r2', MIPU_MAGIC)} cmp r1,r2; bne jg_cpu_path;
+        ldr r1,[r0,#4]; tst r1,#{MIPU_FLAG_DIRECT_ISP}; bne jg_out;
+    jg_cpu_path:
         @ Guard against duplicate RAW+JPEG encodes on the same plane (when caller r4 is valid DRAM ctx*)
         ldr r1,[sp,#{jg_r4_off}]; {c('r0', 0x80000000)} cmp r1,r0; blo jg_site_ok;
         {c('r0', SITE_SECOND)} cmp r5,r0; bne jg_chk_pb;
@@ -1218,7 +1676,7 @@ def _sources(f, st, path_addr, hdr_buf, blk_buf, prev_row, cand_tbl, p, par_job,
     return code
 
 
-def add_photo_lut(plan, *, diag=False):
+def add_photo_lut(plan, *, diag=False, menu=True):
     p = plan.profile
     gw = p.anchor('jpeg_encode')
     empty = p.anchor('pool_is_empty')
@@ -1226,6 +1684,8 @@ def add_photo_lut(plan, *, diag=False):
     for anchor in (gw, empty, teardown):
         if plan.image.read(anchor.address, len(anchor.stock)) != anchor.stock:
             raise ValueError(f'Unexpected Z50 stock bytes at {anchor.name} ({anchor.address:#x})')
+    if plan.image.read(MIPU_APPLY, len(MIPU_APPLY_EXPECTED)) != MIPU_APPLY_EXPECTED:
+        raise ValueError(f'Unexpected Z50 stock bytes at MIPU_APPLY ({MIPU_APPLY:#x})')
 
     def alloc_aligned(data, align=64):
         pad = (-plan.address) % align
@@ -1233,13 +1693,24 @@ def add_photo_lut(plan, *, diag=False):
             plan.alloc(bytes(pad))
         return plan.alloc(data)
 
-    st = alloc_aligned(bytes(ST_BYTES))
-    path_addr = plan.alloc(LUT_PATH)
+    st_init = bytearray(ST_BYTES)
+    struct.pack_into('<I', st_init, ST_SLOT, 1)
+    st = alloc_aligned(bytes(st_init))
+    path_addr = plan.alloc(LUT_PATH + b'\0\0\0')
+    cfg_path = plan.alloc(CFG_PATH + b'\0')
+    cfg_buf = alloc_aligned(bytes(CFG_BYTES))
+    slot_names_init = bytearray((MAX_LUT_SLOTS + 1) * SLOT_NAME_STRIDE)
+    slot_names_init[0:3] = b'OFF'
+    for i in range(1, MAX_LUT_SLOTS + 1):
+        label = f'{i:02d} (Empty)'.encode('ascii')
+        slot_names_init[i * SLOT_NAME_STRIDE:i * SLOT_NAME_STRIDE + len(label)] = label
+    slot_names = alloc_aligned(bytes(slot_names_init))
     hdr_buf = alloc_aligned(bytes(YF4_HEADER_BYTES))
     blk_buf = alloc_aligned(bytes(DLTC_BLOCK_BYTES))
     prev_row = alloc_aligned(bytes(1024))
     cand_tbl = plan.alloc(bytes(POOL_CANDIDATES))
     par_job = alloc_aligned(bytes(PAR_JOB_BYTES))
+    mipu_buf = alloc_aligned(bytes(MIPU_BUF_BYTES))
     diag_buf = alloc_aligned(bytes(DIAG_BYTES)) if diag else None
     diag_path = plan.alloc(DIAG_PATH) if diag else None
     sizes = dict(SIZES)
@@ -1254,6 +1725,7 @@ def add_photo_lut(plan, *, diag=False):
     f = {name: plan.alloc(bytes(size)) for name, size in sizes.items()}
 
     for name, src in _sources(f, st, path_addr, hdr_buf, blk_buf, prev_row, cand_tbl, p, par_job,
+                              mipu_buf, slot_names, cfg_path, cfg_buf,
                               diag_buf=diag_buf, diag_path=diag_path).items():
         clean = '\n'.join(line.split('@', 1)[0].strip() for line in src.splitlines() if line.split('@', 1)[0].strip())
         plan.put(f[name], assemble(clean, f[name], sizes[name]))
@@ -1268,16 +1740,34 @@ def add_photo_lut(plan, *, diag=False):
               'Z50 photo-lut: release pool lease on pool_is_empty (call-free window)', empty_expected)
     plan.edit(teardown.address, jump(teardown.address, f['pool_teardown_gate'], len(teardown.stock)),
               'Z50 photo-lut: release pool lease before pool_teardown', teardown.stock)
+    plan.edit(MIPU_APPLY, jump(MIPU_APPLY, f['mipu_gate'], len(MIPU_APPLY_EXPECTED)),
+              'Z50 photo-lut: Direct-ISP + 60fps MIPU hardware LUT hook', MIPU_APPLY_EXPECTED)
+    plan.on_load(f['boot_load_mipu'])
+
+    if menu:
+        lut_menu.add_lut_menu(
+            plan,
+            st=st,
+            slot_names=slot_names,
+            select_slot_fn=f['select_slot'],
+            st_slot_offset=ST_SLOT,
+        )
 
     feat = dict(
-        mode='direct-single-slot-dltp-v5' + ('-diag' if diag else ''),
+        mode='multi-slot-dltp-v5+direct-isp' + ('+menu' if menu else '') + ('-diag' if diag else ''),
         path=LUT_PATH[:-1].decode('ascii'),
+        cfg_path=CFG_PATH[:-1].decode('ascii'),
         state=hex(st),
+        slot_names=hex(slot_names),
+        cfg_buf=hex(cfg_buf),
+        max_slots=MAX_LUT_SLOTS,
         hdr_buf=hex(hdr_buf),
         blk_buf=hex(blk_buf),
         prev_row=hex(prev_row),
         par_job=hex(par_job),
+        mipu_buf=hex(mipu_buf),
         jpeg_gateway=hex(gw.address),
+        mipu_apply_hook=hex(MIPU_APPLY),
         pool_empty_hook=hex(empty_site),
         pool_teardown_hook=hex(teardown.address),
         pool_candidates=[hex(x) for x in POOL_CANDIDATES],
@@ -1285,8 +1775,9 @@ def add_photo_lut(plan, *, diag=False):
         requires_z50_checksum=True,
         pool_bytes=D2_PAYLOAD_BYTES,
         formats=['NV16', 'NV12'],
-        mipu_preview=False,
-        menu_ui=False,
+        mipu_preview=True,
+        direct_isp=True,
+        menu_ui=menu,
         diag=diag,
         functions={k: hex(v | 1) for k, v in f.items()},
         camera_verified=False,

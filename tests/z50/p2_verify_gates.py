@@ -15,7 +15,7 @@ _, stock = container.extract_any_eg((ROOT / 'Z_50_0260.bin').read_bytes())
 z50 = profile.get('z50')
 z30 = profile.get()
 plan = Plan(stock, card=True, tail_base=0x20000000, profile=z50)
-add_photo_lut(plan)
+add_photo_lut(plan, menu=False)
 md = Cs(CS_ARCH_ARM, CS_MODE_THUMB)
 md.detail = True
 windows = {}
@@ -28,7 +28,12 @@ for edit in plan.edits:
     assert all(not i.group(CS_GRP_CALL) and not i.group(CS_GRP_JUMP) for i in insns)
     windows[site] = site + len(edit.expected)
 
-assert windows == {0x100A9EBA: 0x100A9EC4, 0x100E4F00: 0x100E4F08, 0x100E4F1E: 0x100E4F2A}
+assert windows == {
+    0x100A9EBA: 0x100A9EC4,
+    0x100E19F2: 0x100E19FE,
+    0x100E4F00: 0x100E4F08,
+    0x100E4F1E: 0x100E4F2A,
+}
 assert z30.data['pool_empty_locked'] and not z50.data['pool_empty_locked']
 assert z30.anchor('pool_teardown').address == 0x100CC710
 assert fonts.spec(z50).FONT_COUNT == 24
